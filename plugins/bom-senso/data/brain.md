@@ -16,6 +16,7 @@ When to act and when to ask:
 - Do it and mention it: small, low-risk normalization of the same element in the area you touched (two status icons in one style).
 - Ask first: it adds scope or content, needs a product decision, or changes something the user approved.
 - Never: add elements, styles or content nobody asked for and no existing pattern requires.
+- When you ask with AskUserQuestion and you know the best option, list it first and end its label with "(Recommended)": a question where every item has one is answered with it after 5 s unless the user asks for the alternatives. Leave it out only when the choice is genuinely the user's taste; then the question waits.
 In the final message:
 - When one of these checks affected a decision or the result, close the final message to the user with a "Bom senso:" section, one line per item, saying what was done, changed, left out or asked because of it. Include what you acted on from the operators' "Bom senso:" lines.
 - If no check changed anything, omit the section.

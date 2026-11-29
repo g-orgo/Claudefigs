@@ -1,6 +1,6 @@
 {
   "name": "bom-senso-band",
-  "version": "0.1.0",
-  "description": "Countdown band above the prompt to decline a new Bom senso example within 20 s.",
+  "version": "0.2.0",
+  "description": "Terminal bands: decline a new Bom senso example within 20 s, and follow the recommended answer of a question after 5 s unless the user asks for the alternatives.",
   "types": "./types/index.d.ts"
 }

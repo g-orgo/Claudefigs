@@ -110,6 +110,10 @@ Na tabela do dispatch e no `status.py`, `✓` indica item completo e `○` indic
 
 Quando todos os filhos de um split terminam, as respostas finais são entregues à sessão pai uma única vez. O registro durável dessas entregas fica em `~/.claude/state/prompt-splitter-delivered.json`.
 
+## Pedidos novos numa sessão de split
+
+Uma sessão que já pertence a um split (a sessão principal que despachou o grupo, ou um dos itens, inclusive quando o pedido chega pelo painel Splits) não abre grupo nem sessão nova para um pedido novo: ele vira um item novo do mesmo grupo. O hook avisa na própria sessão ("this session belongs to split group <id>") e o `dispatch.py` anexa sozinho: mantém o `group` e o `parent`, continua a numeração depois dos itens existentes e grava `batch` 2, 3... em cada anexo. O `after` pode citar itens que já existiam no grupo. Cada lote é entregue à mesma sessão principal quando todos os seus itens terminam, mesmo que o primeiro lote já tenha sido entregue (a entrega fica registrada como `<grupo>.<lote>`). `--append <grupo>` escolhe o grupo explicitamente e `--new-group` força um grupo novo; o salão do escritório sempre usa `--new-group`, porque ali cada pedido abre uma sala nova.
+
 ## Sessões ocultas no `/resume`
 
 As sessões `split-*` são filhas de background e não aparecem no `/resume`: só a sessão pai fica na lista, e ao retomá-la o painel Splits abre de novo. Um hook de `Stop` e de `PostToolUse` (só quando `CLAUDE_SPLIT_CHILD=1`) grava um registro `{"type":"continued-in",...}` no fim do transcript da filha, sem espaços, porque o Claude Code procura esse texto exato. O alvo é o transcript do pai quando ele está na mesma pasta de projeto; senão, a própria filha (o filtro só exige que o alvo exista). O registro não muda o mtime do arquivo e é ignorado quando a própria filha é carregada (`claude attach` e `--resume <id>` continuam funcionando). No `/resume`, Ctrl+A (todos os projetos) também não mostra as filhas.

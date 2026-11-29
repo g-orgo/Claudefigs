@@ -24,6 +24,8 @@ export type SplitRecord = {
   chain_len?: number
   label?: string
   mode?: 'sync' | 'async'
+  // Dispatch run of the group the item came in: 1 for the first, 2+ for items appended later.
+  batch?: number
 }
 
 export type ChildRow = {
@@ -50,6 +52,8 @@ export type ChildRow = {
   failed: boolean
   // True when the item ended idle without a done state, so it waits for the user.
   blocked: boolean
+  // Dispatch run of the item inside its group (absent or 1 for the first run).
+  batch?: number
 }
 
 export type SplitGroup = {

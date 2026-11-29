@@ -383,6 +383,7 @@ function rowsOf(records: SplitRecord[], live: LiveAgent[], now: number): ChildRo
         awaitsAnswer: false,
         failed,
         blocked,
+        batch: r.batch ?? 1,
       })
     })
   }
@@ -536,10 +537,18 @@ function isSettled(child: ChildRow): boolean {
   return isComplete(child) || (child.failed && !child.isRunning && !child.isWaiting)
 }
 
+// Each dispatch run of a group is delivered once: the first run under the group id (as before),
+// items appended later under "<group>.<batch>", so a group delivered already still sends them.
+export function deliveryKey(child: ChildRow): string {
+  const batch = child.batch ?? 1
+  return batch > 1 ? `${child.group}.${batch}` : child.group
+}
+
 export function readyGroups(children: ChildRow[], done: readonly string[]): string[] {
   const groups = new Map<string, ChildRow[]>()
   for (const child of children) {
-    groups.set(child.group, [...(groups.get(child.group) ?? []), child])
+    const key = deliveryKey(child)
+    groups.set(key, [...(groups.get(key) ?? []), child])
   }
   return Array.from(groups)
     .filter(([group, kids]) => !done.includes(group) && kids.every(isSettled))
@@ -974,7 +983,7 @@ export async function pollOnce($: Dollar): Promise<void> {
       const latest = await doneGroups()
       if (latest.includes(group)) continue
       const replies: { name: string; reply?: string }[] = []
-      for (const kid of mine.filter(c => c.group === group)) {
+      for (const kid of mine.filter(c => deliveryKey(c) === group)) {
         const reply = finalReply(await readTranscriptText($, kid))
         replies.push({ name: kid.name, reply })
       }

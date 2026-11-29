@@ -484,7 +484,7 @@ class Office:
             return
         if kind == "hall":
             plan = self._write_plan(title, prompt)
-            argv = [sys.executable, DISPATCH, plan]
+            argv = [sys.executable, DISPATCH, plan, "--new-group"]  # the hall always opens a new room
         self.inflight = True
         job = {"kind": kind, "draft": self.composer.state(), "title": title, "plan": plan}
         self.composer.clear()  # instant feedback: the draft leaves now and comes back only if the send fails.

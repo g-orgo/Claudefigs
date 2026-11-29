@@ -3,6 +3,9 @@
 Numbered items are counted in the prompt and in the files it points to; the prompt alone is also
 checked for several unnumbered requests (separate lines, bullets, sentences or connectors).
 
+When the session already belongs to a split run (parent of a group, or one of its items), the
+hint says so: new work goes into that group as new items, never into a new group or session.
+
 Never fails: any error results in silence and exit code 0.
 """
 
@@ -26,6 +29,43 @@ NOT_USER_PREFIXES = (
     "Resultados do split",
 )
 
+# Prompts that must never be re-dispatched as new items: a dispatched item's own first prompt,
+# and the office room order that tells the parent to work inside itself (office.ROOM_PREFIX).
+NO_APPEND_MARKS = ("You were started by prompt-splitter", "nao use o prompt-splitter")
+STATE_FILE = os.path.expanduser("~/.claude/state/prompt-splitter.jsonl")
+
+
+def split_membership(session: str) -> tuple[str, str] | None:
+    """Return (group, role) for the split run this session belongs to, or None.
+
+    role is "item <label>" when the session is a dispatched item (its record id is the short
+    session id), else "parent" when it dispatched a group. Same rule as dispatch.session_group.
+    """
+    if not session:
+        return None
+    short = session[:8]
+    child = parent = None
+    with open(STATE_FILE, encoding="utf-8") as fh:
+        for line in fh:
+            if short not in line:  # cheap filter: most lines are about other sessions
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or not rec.get("group"):
+                continue
+            if rec.get("id") == short and rec.get("parent"):
+                child = rec
+            elif rec.get("parent") == session:
+                parent = rec
+    if child:
+        return str(child["group"]), f"item {child.get('label') or child.get('index') or '?'}"
+    if parent:
+        return str(parent["group"]), "parent"
+    return None
+
+
 def is_excluded(path: str) -> bool:
     """True when the path lives inside the plugin root or inside ~/.claude/ (never user work files)."""
     real = os.path.realpath(path)
@@ -45,6 +85,19 @@ HINT_UNNUMBERED = (
     "prompt-splitter: this prompt seems to contain {n} separate unnumbered requests. "
     "Do NOT start the work yet. If it is really a single request with details, ignore this note "
     "and proceed normally. Otherwise " + ASK[0].lower() + ASK[1:]
+)
+
+APPEND_NOTE = (
+    " This session already belongs to split group {group} (as {role}): the new requests are new items "
+    "of that group, so run dispatch.py without --new-group (it appends to the group by itself) and "
+    "never start a new split group or session for them."
+)
+MEMBER_HINT = (
+    "prompt-splitter: this session belongs to split group {group} (as {role}). If this prompt asks "
+    "for new work, and not a question about the results or a follow-up on {own}, do not do it here "
+    "and do not create a new split group or session: invoke the prompt-splitter `split` skill and "
+    "dispatch it as a new item of group {group} (dispatch.py appends to it by itself). Otherwise "
+    "ignore this note."
 )
 
 # Unnumbered detection works on lowercase, accent-free text.
@@ -187,6 +240,13 @@ def count_unnumbered(prompt: str) -> int:
     return 0
 
 
+def has_request(prompt: str) -> bool:
+    """True when at least one line of the prompt reads as a request (verb, desire or problem report)."""
+    text = FENCE_RE.sub("\n", normalize(prompt))
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith(">")]
+    return any(line_requests(BULLET_RE.sub("", ln, count=1))[0] for ln in lines)
+
+
 def clean_token(token: str) -> str:
     token = token.strip()
     while token and token[0] in LEADING_NOISE:
@@ -231,13 +291,18 @@ def main() -> int:
             return 0
         if prompt.lstrip().startswith(NOT_USER_PREFIXES):
             return 0
+        try:
+            member = split_membership(str(data.get("session_id") or ""))
+        except Exception:
+            member = None
+        note = APPEND_NOTE.format(group=member[0], role=member[1]) if member else ""
         count = len(ITEM_RE.findall(prompt))
         if count >= 2:
-            print(HINT.format(source="this prompt", n=count))
+            print(HINT.format(source="this prompt", n=count) + note)
             return 0
         unnumbered = count_unnumbered(prompt)
         if unnumbered:
-            print(HINT_UNNUMBERED.format(n=unnumbered))
+            print(HINT_UNNUMBERED.format(n=unnumbered) + note)
             return 0
         cwd = data.get("cwd") or os.getcwd()
         for token in file_candidates(prompt):
@@ -246,8 +311,11 @@ def main() -> int:
                 continue
             result = count_in_file(token, cwd)
             if result and result[1] >= 2:
-                print(HINT.format(source=f"the file {result[0]}", n=result[1]))
-                break
+                print(HINT.format(source=f"the file {result[0]}", n=result[1]) + note)
+                return 0
+        if member and has_request(prompt) and not any(mark in prompt for mark in NO_APPEND_MARKS):
+            own = "this item's own work" if member[1] != "parent" else "the work already done in this session"
+            print(MEMBER_HINT.format(group=member[0], role=member[1], own=own))
     except Exception:
         pass
     return 0

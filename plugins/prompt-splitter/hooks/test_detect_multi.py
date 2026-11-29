@@ -150,5 +150,58 @@ class NumberedStillWorksTest(unittest.TestCase):
         self.assertEqual(run_hook("/split Fix the login\nUpdate the docs"), "")
 
 
+
+class SplitMembershipTest(unittest.TestCase):
+    """A session that belongs to a split run is told to append new work to that group."""
+
+    PARENT = "aaaaaaaa-1111-2222-3333-444444444444"
+    CHILD = "c0000001-5555-6666-7777-888888888888"
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "prompt-splitter.jsonl")
+        with open(self.state, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": "c0000001", "name": "split-a", "parent": self.PARENT,
+                                 "group": "g1", "index": 1, "label": "1"}) + "\n")
+        patch = mock.patch.object(detect_multi, "STATE_FILE", self.state)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def hook(self, prompt: str, session: str) -> str:
+        out = io.StringIO()
+        stdin = io.StringIO(json.dumps({"prompt": prompt, "session_id": session, "cwd": self.tmp}))
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_SPLIT_CHILD"}
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out):
+            detect_multi.main()
+        return out.getvalue()
+
+    def test_membership_roles(self):
+        self.assertEqual(detect_multi.split_membership(self.PARENT), ("g1", "parent"))
+        self.assertEqual(detect_multi.split_membership(self.CHILD), ("g1", "item 1"))
+        self.assertIsNone(detect_multi.split_membership("bbbbbbbb-other"))
+
+    def test_single_request_in_parent_points_to_the_group(self):
+        out = self.hook("corrija o botao de salvar da tela de perfil", self.PARENT)
+        self.assertIn("split group g1 (as parent)", out)
+        self.assertIn("new item of group g1", out)
+
+    def test_single_request_in_child_points_to_the_same_group(self):
+        out = self.hook("adicione um filtro por data na lista de pedidos", self.CHILD)
+        self.assertIn("split group g1 (as item 1)", out)
+
+    def test_multi_request_hint_carries_the_append_note(self):
+        out = self.hook("1. corrija o login\n2. adicione o logout", self.PARENT)
+        self.assertIn("numbered requests", out)
+        self.assertIn("without --new-group", out)
+
+    def test_silent_for_questions_outsiders_and_child_first_prompt(self):
+        self.assertEqual(self.hook("o que aconteceu com o item 2?", self.PARENT), "")
+        self.assertEqual(self.hook("corrija o botao de salvar da tela", "bbbbbbbb-other"), "")
+        first = "corrija o botao de salvar.\nYou were started by prompt-splitter as one of 2 parallel sessions"
+        self.assertEqual(self.hook(first, self.CHILD), "")
+
+
 if __name__ == "__main__":
     unittest.main()

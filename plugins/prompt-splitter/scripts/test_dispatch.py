@@ -35,7 +35,7 @@ def read_records(path: str) -> list[dict]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
-class DispatchTest(unittest.TestCase):
+class DispatchBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.state_dir = os.path.join(self.tmp, "state")
@@ -64,6 +64,8 @@ class DispatchTest(unittest.TestCase):
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             return dispatch.main()
 
+
+class DispatchTest(DispatchBase):
     def test_order_is_topological_and_stable(self):
         groups = [
             {"name": "a", "prompt": "pa", "after": ["c"]},
@@ -231,6 +233,100 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(launched[0]["index"], 2)
         self.assertEqual(launched[0]["after"], [1])
         self.assertNotIn("state", launched[0])
+
+
+    def test_waiter_resolves_dependency_on_existing_item(self):
+        dispatch.record({"id": "old-1", "name": "split-old", "parent": "P", "group": "g1", "index": 1,
+                         "started": "2026-01-01T00:00:00+00:00"})
+        state = {
+            "common": {"cwd": self.tmp, "parent": "P", "group": "g1", "total": 2, "batch": 2,
+                       "parent_transcript": "", "parent_cwd": self.tmp},
+            "permission_mode": None,
+            "view": "none",
+            "deadline": time.time() + 3600,
+            "launched": {},
+            "existing": [1],
+            "pending": [{"index": 2, "after": [1], "group": {"name": "new", "prompt": "p2"},
+                         "chain": 2, "step": 1, "chain_len": 1, "label": "2", "mode": "async"}],
+        }
+        state_path = os.path.join(self.tmp, "wait.json")
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        agents = {"old-1": {"id": "old-1", "status": "idle"}}
+        with mock.patch.object(dispatch, "load_live_agents", return_value=agents), \
+                mock.patch.object(dispatch.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(dispatch.wait_main(state_path), 0)
+        launched = read_records(self.state_file)[-1]
+        self.assertEqual((launched["id"], launched["group"], launched["batch"]), ("sid-1", "g1", 2))
+
+
+class AppendTest(DispatchBase):
+    """A session that already belongs to a split run appends to that group instead of a new one."""
+
+    PARENT = "aaaaaaaa-1111-2222-3333-444444444444"
+
+    def _fake_start(self, group, cwd, mode, parent=None):
+        self.counter += 1
+        return f"c{self.counter:07d}", "split-" + group["name"]  # real ids are 8 chars
+
+    def first_run(self):
+        groups = [
+            {"name": "a", "title": "A", "prompt": "pa"},
+            {"name": "b", "title": "B", "prompt": "pb"},
+            {"name": "c", "title": "C", "prompt": "pc", "after": ["b"]},
+        ]
+        self.assertEqual(self.run_main(groups, ["--parent", self.PARENT]), 0)
+        return read_records(self.state_file)
+
+    def test_parent_session_appends_to_its_group(self):
+        first = self.first_run()
+        group = first[0]["group"]
+        self.assertEqual({r["batch"] for r in first}, {1})
+        self.assertEqual(self.run_main([{"name": "d", "title": "D", "prompt": "pd"}], ["--parent", self.PARENT]), 0)
+        new = read_records(self.state_file)[len(first):]
+        self.assertEqual(len(new), 1)
+        self.assertEqual(new[0]["group"], group)
+        self.assertEqual(new[0]["parent"], self.PARENT)
+        self.assertEqual((new[0]["index"], new[0]["label"], new[0]["chain"]), (4, "3", 3))
+        self.assertEqual((new[0]["batch"], new[0]["total"]), (2, 4))
+
+    def test_child_session_appends_to_the_group_of_its_parent(self):
+        first = self.first_run()
+        child = first[0]["id"] + "-rest-of-the-session-uuid"  # record ids are the short session id
+        self.run_main([{"name": "d", "prompt": "pd"}, {"name": "e", "prompt": "pe"}], ["--parent", child])
+        new = read_records(self.state_file)[len(first):]
+        self.assertEqual({r["group"] for r in new}, {first[0]["group"]})
+        self.assertEqual({r["parent"] for r in new}, {self.PARENT})
+        self.assertEqual([r["index"] for r in new], [4, 5])
+        self.assertEqual([r["label"] for r in new], ["3", "4"])
+        self.assertEqual(self.start.call_args.kwargs["parent"], self.PARENT)
+
+    def test_after_can_name_existing_items_and_waiter_key_is_per_batch(self):
+        first = self.first_run()
+        group = first[0]["group"]
+        self.run_main([{"name": "d", "prompt": "pd", "after": ["c"]}], ["--parent", self.PARENT])
+        waiting = read_records(self.state_file)[-1]
+        self.assertEqual((waiting["state"], waiting["index"], waiting["after"]), ("waiting", 4, [3]))
+        state, run_key = self.spawn.call_args.args
+        self.assertEqual(run_key, f"{group}.2")
+        self.assertEqual(state["existing"], [3])
+
+    def test_new_group_flag_and_unrelated_session_start_fresh(self):
+        first = self.first_run()
+        self.run_main([{"name": "d", "prompt": "pd"}], ["--parent", self.PARENT, "--new-group"])
+        self.run_main([{"name": "e", "prompt": "pe"}], ["--parent", "bbbbbbbb-other"])
+        new = read_records(self.state_file)[len(first):]
+        self.assertEqual(len({first[0]["group"], new[0]["group"], new[1]["group"]}), 3)
+        self.assertEqual([(r["index"], r["batch"]) for r in new], [(1, 1), (1, 1)])
+
+    def test_explicit_append_and_unknown_group(self):
+        first = self.first_run()
+        self.run_main([{"name": "d", "prompt": "pd"}], ["--parent", "bbbbbbbb-other", "--append", first[0]["group"]])
+        self.assertEqual(read_records(self.state_file)[-1]["group"], first[0]["group"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            self.run_main([{"name": "e", "prompt": "pe"}], ["--append", "nope1234"])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 class StatusTest(unittest.TestCase):

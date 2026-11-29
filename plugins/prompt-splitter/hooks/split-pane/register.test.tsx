@@ -14,6 +14,7 @@ import {
   markOf,
   PENDING_MARK,
   collapseActivity,
+  deliveryKey,
   deliveryText,
   groupLabel,
   isStale,
@@ -83,6 +84,20 @@ test('a group with an idle blocked child is ready, unless that child asks the us
   expect(readyGroups([blocked], [])).toEqual(['gb'])
   expect(readyGroups([{ ...blocked, awaitsAnswer: true }], [])).toEqual([])
   expect(readyGroups([{ ...blocked, blocked: false, failed: true }], [])).toEqual(['gb'])
+})
+
+test('items appended to a delivered group are delivered again as their own batch', () => {
+  const rows = buildRows(parseRecords(LINES), ENDED, PARENT, NOW)
+  const extra = { ...rows[0], id: 'c3', name: 'split-gamma', index: 3, batch: 2 }
+  expect(deliveryKey(extra)).toBe('g1.2')
+  expect(deliveryKey(rows[0])).toBe('g1')
+  // The first run was delivered already: only the appended batch is ready.
+  expect(readyGroups([...rows, extra], ['g1'])).toEqual(['g1.2'])
+  expect(readyGroups([...rows, extra], ['g1', 'g1.2'])).toEqual([])
+  // A running appended item does not hold back the first run, nor is sent itself.
+  expect(readyGroups([...rows, { ...extra, isRunning: true }], [])).toEqual(['g1'])
+  const appended = parseRecords(LINES + '\n{"id":"c3","name":"split-gamma","cwd":"/w","started":"2026-10-24T10:00:00Z","parent":"parent-session","group":"g1","index":3,"batch":2}')
+  expect(buildRows(appended, ENDED, PARENT, NOW).map(r => r.batch)).toEqual([1, 1, 2])
 })
 
 test('a group with a running child is not ready', () => {
