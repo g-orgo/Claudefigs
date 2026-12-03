@@ -51,6 +51,8 @@ MISSING_GRACE_S = 90
 # A just-launched item may not report "working" yet, so it never counts as ended this early.
 MIN_RUN_S = 45
 WAIT_GIVE_UP_S = 12 * 60 * 60
+# The automatic revive (hooks, viewer) leaves queues untouched for longer than this alone.
+AUTO_REVIVE_MAX_AGE_S = 7 * 24 * 60 * 60
 # Completion icons shown before each item in the table (same marks as status.py).
 DONE_MARK = "✓"
 PENDING_MARK = "○"
@@ -263,6 +265,34 @@ def refresh_existing(state: dict) -> None:
         state["launched"][str(index)] = {"id": rec.get("id"), "started": iso_epoch(rec.get("started"))}
 
 
+def reconcile(state: dict, records: list[dict]) -> None:
+    """Make a saved queue match the dispatch records, which are the source of truth: drop the
+    pending items that already started and fill in the started ones. State files older than v2
+    never removed a started item, so there an item also needs its waiting record to stay."""
+    latest = last_per_index([r for r in records if r.get("group") == state["common"]["group"]])
+    current = state.get("v") == 2
+    keep = []
+    for item in state["pending"]:
+        rec = latest.get(item["index"])
+        if (rec is None and current) or (rec is not None and rec.get("state") == "waiting"):
+            keep.append(item)
+    state["pending"] = keep
+    launched = state.setdefault("launched", {})
+    for index, rec in latest.items():
+        if rec.get("state") != "waiting":
+            launched[str(index)] = {"id": rec.get("id"), "started": iso_epoch(rec.get("started"))}
+
+
+def already_started(state: dict, item: dict, records: list[dict]) -> bool:
+    """True when the records show this item launched (by another waiter, or before a crash)."""
+    latest = last_per_index([r for r in records if r.get("group") == state["common"]["group"]])
+    rec = latest.get(item["index"])
+    if rec is None or rec.get("state") == "waiting":
+        return False
+    state["launched"][str(item["index"])] = {"id": rec.get("id"), "started": iso_epoch(rec.get("started"))}
+    return True
+
+
 def record(entry: dict) -> None:
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE, "a", encoding="utf-8") as fh:
@@ -352,9 +382,12 @@ def try_launch(state: dict, item: dict, agents: dict, agents_at: float) -> bool:
     """Launch one waiting item if its dependencies ended and a slot is free. Runs under the launch lock."""
     now = time.time()
     with launch_lock():
+        records = load_records(STATE_FILE)
+        if already_started(state, item, records):
+            return True
         if not all(dep_ended(state, dep, agents, now) for dep in item["after"]):
             return False
-        if free_slots(agents, load_records(STATE_FILE), now=agents_at, limit=state.get("max")) < 1:
+        if free_slots(agents, records, now=agents_at, limit=state.get("max")) < 1:
             return False
         launch_waiting(state, item)
         return True
@@ -406,6 +439,13 @@ def pid_alive(pid, state_path: str) -> bool:
     return True
 
 
+def waiter_alive(state: dict, state_path: str) -> bool:
+    """pid_alive, plus a process scan for the old versions that did not save the waiter pid."""
+    if state.get("v") == 2 or not os.path.isdir(PROC_DIR):
+        return pid_alive(state.get("pid"), state_path)
+    return any(pid_alive(int(name), state_path) for name in os.listdir(PROC_DIR) if name.isdigit())
+
+
 def set_waiter_pid(state_path: str, pid: int) -> None:
     """Record the pid of a waiter right after it starts, so a revive never starts a second one."""
     try:
@@ -418,20 +458,30 @@ def set_waiter_pid(state_path: str, pid: int) -> None:
         write_state(state_path, state)
 
 
-def revive_main() -> int:
-    """Restart a waiter for each v2 state file that still has pending items and whose waiter is dead."""
+def revive_main(auto: bool = False) -> int:
+    """Restart a waiter for each state file that still has items to start and whose waiter is dead.
+    auto: called by the hooks and the viewer, so it skips queues left alone for too long."""
     revived = []
     with launch_lock():
+        records = load_records(STATE_FILE)
         for path in sorted(glob.glob(os.path.join(STATE_DIR, "prompt-splitter-wait-*.json"))):
             try:
                 with open(path, encoding="utf-8") as fh:
                     state = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if not isinstance(state, dict) or state.get("v") != 2 or not state.get("pending"):
+            if not isinstance(state, dict) or not state.get("pending"):
                 continue
-            if pid_alive(state.get("pid"), path):
+            if not isinstance(state.get("common"), dict) or not state["common"].get("group"):
                 continue
+            if auto and time.time() - os.path.getmtime(path) > AUTO_REVIVE_MAX_AGE_S:
+                continue
+            if waiter_alive(state, path):
+                continue
+            reconcile(state, records)
+            if not state["pending"]:
+                continue
+            state["v"] = 2
             group_id = os.path.basename(path)[len("prompt-splitter-wait-"):-len(".json")]
             state["deadline"] = time.time() + WAIT_GIVE_UP_S  # a long downtime must not expire the queue at once
             write_state(path, state)
@@ -498,6 +548,7 @@ def main() -> int:
     parser.add_argument(
         "--revive", action="store_true", help="Restart waiters for queues whose waiter process is gone."
     )
+    parser.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wait", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.max is not None and args.max < 1:
@@ -505,7 +556,7 @@ def main() -> int:
     if args.wait:
         return wait_main(args.wait)
     if args.revive:
-        return revive_main()
+        return revive_main(auto=args.auto)
     if not args.plan:
         parser.error("plan.json is required")
     session = args.parent or os.environ.get("CLAUDE_CODE_SESSION_ID") or None

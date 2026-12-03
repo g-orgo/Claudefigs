@@ -89,7 +89,9 @@ Configuração opcional em `~/.claude/prompt-splitter.json`:
 Flags do `dispatch.py`:
 
 - `--max N`: troca o máximo por um número só nessa execução.
-- `--revive`: reinicia as filas cujo waiter morreu (reboot ou crash). Vale só para filas criadas a partir da versão 0.14.0.
+- `--revive`: reinicia as filas cujo waiter morreu (reboot ou crash), de qualquer versão. O que ainda falta iniciar vem do registro de envios, então nada que já rodou roda de novo.
+
+Isso também acontece sozinho: ao abrir uma sessão do Claude, ao enviar um prompt e, com o escritório aberto, uma vez por minuto. O modo automático ignora filas paradas há mais de 7 dias.
 
 Quando o escritório retoma várias sessões depois de um limite de uso, vale o mesmo máximo: o que não couber aparece como "N na fila, esperando memoria" e é tentado de novo a cada 15 s.
 

@@ -23,6 +23,8 @@ FRAME_S = 1 / 8
 ESC_S = 0.05  # a lone Esc this old is the key, not the start of a sequence.
 DRAW_S = 1 / 30  # input redraws sooner than the next tick, but a mouse flood does not draw per report.
 REFRESH_TICKS = 4
+REVIVE_EVERY_S = 60  # how often the viewer restarts the queues whose waiter died.
+DISPATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dispatch.py")
 FONT = "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf"
 NEXT = {"\x1b[C", "\x1b[B"}
 PREVIOUS = {"\x1b[D", "\x1b[A"}
@@ -323,6 +325,20 @@ class FrameClock:
         return max(0, until)
 
 
+def revive_queues() -> None:
+    """Restart, in the background, the queues whose waiter died (reboot, crash, memory kill)."""
+    try:
+        subprocess.Popen(
+            [sys.executable, DISPATCH, "--revive", "--auto"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def run(source, demo: bool = False) -> int:
     if not sys.stdout.isatty() or not sys.stdin.isatty():
         print("claude split precisa de um terminal.", file=sys.stderr)
@@ -335,6 +351,7 @@ def run(source, demo: bool = False) -> int:
     scene = Office(*shutil.get_terminal_size(), sender=launch, demo=demo)
     source.start()
     pending, pending_at = "", 0.0
+    revive_at = 0.0
     paste = None  # keys of a bracketed paste in progress, or None
     decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     try:
@@ -349,6 +366,9 @@ def run(source, demo: bool = False) -> int:
                 resized[0] = False
                 scene.resize(*shutil.get_terminal_size())
                 clock.dirty = True
+            if not demo and now >= revive_at:
+                revive_at = now + REVIVE_EVERY_S
+                revive_queues()
             if clock.tick_due(now):
                 if scene.tick % REFRESH_TICKS == 0:
                     scene.set_workers(source.snapshot())

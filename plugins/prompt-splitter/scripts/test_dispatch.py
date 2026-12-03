@@ -534,29 +534,71 @@ class SlotLimitTest(DispatchBase):
         self.assertEqual(len(ids), 20)
         self.assertEqual(len(set(ids)), 20)
 
-    def test_revive_ignores_old_state_files(self):
-        os.makedirs(self.state_dir, exist_ok=True)
-        with open(os.path.join(self.state_dir, "prompt-splitter-wait-old.json"), "w", encoding="utf-8") as fh:
-            json.dump({"pending": [{"index": 1}]}, fh)
-        current = os.path.join(self.state_dir, "prompt-splitter-wait-new.json")
-        with open(current, "w", encoding="utf-8") as fh:
-            json.dump({"v": 2, "pid": None, "pending": [{"index": 1, "after": []}]}, fh)
-        with mock.patch.object(dispatch, "start_waiter_process", return_value="log") as start, \
-                mock.patch.object(sys, "argv", ["dispatch.py", "--revive"]), \
-                contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(dispatch.main(), 0)
-        start.assert_called_once_with(current, "new")
-
 
 class ReviveTest(DispatchBase):
     def write_waiter_state(self, name, **fields):
         os.makedirs(self.state_dir, exist_ok=True)
         path = os.path.join(self.state_dir, f"prompt-splitter-wait-{name}.json")
-        state = {"v": 2, "pid": None, "pending": [{"index": 1, "after": []}], "deadline": 0}
+        state = {"v": 2, "pid": None, "pending": [{"index": 1, "after": []}], "deadline": 0,
+                 "common": {"group": "g"}, "launched": {}}
         state.update(fields)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
         return path
+
+    def revive(self, *flags):
+        with mock.patch.object(dispatch, "start_waiter_process", return_value="log") as start, \
+                mock.patch.object(sys, "argv", ["dispatch.py", "--revive", *flags]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dispatch.main(), 0)
+        return start
+
+    def read_state(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_old_state_file_keeps_only_the_items_still_waiting(self):
+        rec = {"group": "g", "started": "2026-01-01T00:00:00+00:00"}
+        dispatch.record({**rec, "id": "a", "index": 1})
+        dispatch.record({**rec, "id": "wait-g-2", "index": 2, "state": "waiting"})
+        dispatch.record({**rec, "id": "b", "index": 2})
+        dispatch.record({**rec, "id": "wait-g-3", "index": 3, "state": "waiting"})
+        pending = [{"index": 2, "after": [1]}, {"index": 3, "after": [2]}, {"index": 4, "after": []}]
+        path = self.write_waiter_state("g", v=None, pending=pending)
+        self.revive().assert_called_once_with(path, "g")
+        state = self.read_state(path)
+        self.assertEqual([i["index"] for i in state["pending"]], [3])
+        self.assertEqual(state["launched"]["2"]["id"], "b")
+        self.assertEqual(state["v"], 2)
+
+    def test_finished_queue_is_not_revived(self):
+        dispatch.record({"group": "g", "id": "a", "index": 1, "started": "2026-01-01T00:00:00+00:00"})
+        self.write_waiter_state("g", v=None)
+        self.write_waiter_state("g.2")
+        self.revive().assert_not_called()
+
+    def test_live_waiter_is_not_duplicated(self):
+        self.write_waiter_state("g")
+        with mock.patch.object(dispatch, "pid_alive", return_value=True):
+            self.revive().assert_not_called()
+            self.write_waiter_state("g", v=None)
+            dispatch.record({"group": "g", "id": "w", "index": 1, "state": "waiting"})
+            self.revive().assert_not_called()
+
+    def test_auto_skips_abandoned_queues_and_manual_does_not(self):
+        path = self.write_waiter_state("g")
+        old = time.time() - dispatch.AUTO_REVIVE_MAX_AGE_S - 60
+        os.utime(path, (old, old))
+        self.revive("--auto").assert_not_called()
+        self.revive().assert_called_once_with(path, "g")
+
+    def test_item_started_by_someone_else_is_not_started_again(self):
+        dispatch.record({"group": "g", "id": "a", "index": 1, "started": "2026-01-01T00:00:00+00:00"})
+        path = self.write_waiter_state("g", deadline=time.time() + 60)
+        with mock.patch.object(dispatch, "load_live_agents", return_value={}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(dispatch.wait_main(path), 0)
+        self.assertEqual(self.start.call_count, 0)
 
     def test_revive_resets_an_expired_deadline(self):
         path = self.write_waiter_state("old-deadline")
