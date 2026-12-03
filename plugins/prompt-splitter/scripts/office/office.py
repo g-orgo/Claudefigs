@@ -15,6 +15,7 @@ from .clipboard import UNAVAILABLE, read_clipboard
 from .composer import (BACK_H, BACK_W, MIN_ROWS, PANEL_ROWS_SHORT, PLATE_ROWS, POPUP_ROWS, TEXT_TOP_ROWS, Composer, draw_back_button,
                        draw_composer, draw_popup, field_geometry, panel_rows)
 from .data import full_session_id, load_agents_once
+from slots import free_slots, launch_lock, load_live_agents, load_records, note_launch  # noqa: E402  (scripts dir is on sys.path via .data)
 from .hall import BACK, WAREHOUSE, Hall, doors_of
 from .hallart import BAY_W
 from .hallplan import WIDE_COLS, WIDE_ROWS
@@ -30,6 +31,7 @@ FLOOR_GAP = 2  # rows of floor kept between the box and the footer in the wide h
 EXTRA_FLOOR_MARGIN = 1  # rows of floor above and below the box where the floor is extended for it.
 ROOM_BUSY = ("working", "thinking")
 LIMIT_WINDOW_MS = 24 * 3600 * 1000  # a usage-limit stop older than this is not resumed.
+DEFERRED_RETRY_S = 15  # seconds between retries of a batch target waiting for a free slot.
 WEEKLY_WINDOW_MS = 8 * 24 * 3600 * 1000  # weekly limits wait longer for their reset.
 UNKNOWN_RESET_MS = 15 * 60 * 1000  # without a known reset time, resume after this long.
 ROOM_PREFIX = (
@@ -62,7 +64,10 @@ class Office:
         self._floor = None
         self.results: queue.Queue = queue.Queue()
         self.inflight = False
-        self.resumed: set[tuple] = set()  # (worker id, limit_at_ms) already resumed or being resumed.
+        self.resumed: set[tuple] = set()  # (worker id, limit_at_ms) already resumed, being resumed or deferred.
+        self.deferred: list[dict] = []  # batch targets waiting for a free RAM slot: {target, prompt, kind}.
+        self._deferred_at = 0.0  # monotonic time of the last deferral or retry.
+        self._retrying = False  # a retry of the deferred targets is running on its thread.
         self.last_resume: tuple[int, int] | None = None  # (sent, failed) of the last resume batch.
         self.notice = Notice()  # the usage-limit pop-up.
         self.seen_limits: set[tuple] = set()  # (worker id, limit_at_ms) the pop-up already announced.
@@ -291,6 +296,8 @@ class Office:
     def step(self) -> None:
         self.tick += 1
         self.drain()
+        if self.deferred and not self._retrying and not self.demo and time.monotonic() - self._deferred_at >= DEFERRED_RETRY_S:
+            self._start_retry()
         self._refresh_asking()
         room_ids = self._room_ids()
         actors = [self.scene.actors[w.id] for w in self.workers]
@@ -590,40 +597,100 @@ class Office:
         self.inflight = True
         threading.Thread(target=self._run_batch, args=(job,), daemon=True).start()
 
+    def _send_batch_target(self, target: dict, prompt: str) -> dict:
+        """One resume of the batch, gated by the RAM slots: deferred when no slot is free or the registry is unknown."""
+        outcome = {"worker_id": target["worker_id"], "ok": False, "copied": False, "skipped": False, "deferred": False}
+        try:
+            if self._busy(target["worker_id"]):
+                outcome["skipped"] = True  # started or ended in the meantime: never stopped or resumed.
+                return outcome
+            with launch_lock():
+                agents = load_live_agents()
+                if agents is None or free_slots(agents, load_records()) < 1:
+                    outcome["deferred"] = True  # waits for a free slot: neither failed nor skipped.
+                    return outcome
+                if target["attachable"]:
+                    try:  # an idle or done session must be stopped before a resume continues it under the same id.
+                        subprocess.run(["claude", "stop", target["worker_id"]], capture_output=True, text=True, timeout=30)
+                    except Exception:  # already exited or failed: the resume still runs.
+                        pass
+                code, output = self.sender(["claude", "--bg", "--resume", target["session_id"], prompt], target["cwd"] or None)
+                outcome["ok"] = code == 0
+                outcome["copied"] = bool(COPY_WORDING.search(output or ""))
+                if outcome["ok"]:
+                    note_launch(target["worker_id"])
+        except Exception:  # a launch failure, timeout included, only means this target did not get the text.
+            outcome["ok"] = False
+        return outcome
+
     def _run_batch(self, job: dict) -> None:
         """Sends the batch one target after another, rechecking each target right before its own send."""
         outcomes = []
         for target in job["targets"]:
-            outcome = {"worker_id": target["worker_id"], "ok": False, "copied": False, "skipped": False}
-            try:
-                if self._busy(target["worker_id"]):
-                    outcome["skipped"] = True  # started or ended in the meantime: never stopped or resumed.
-                else:
-                    if target["attachable"]:
-                        try:  # an idle or done session must be stopped before a resume continues it under the same id.
-                            subprocess.run(["claude", "stop", target["worker_id"]], capture_output=True, text=True, timeout=30)
-                        except Exception:  # already exited or failed: the resume still runs.
-                            pass
-                    code, output = self.sender(["claude", "--bg", "--resume", target["session_id"], job["prompt"]], target["cwd"] or None)
-                    outcome["ok"] = code == 0
-                    outcome["copied"] = bool(COPY_WORDING.search(output or ""))
-            except Exception:  # a launch failure, timeout included, only means this target did not get the text.
-                outcome["ok"] = False
+            outcome = self._send_batch_target(target, job["prompt"])
+            outcome["target"] = target
             outcomes.append(outcome)
         job["outcomes"] = outcomes
         self.results.put((job, any(o["ok"] for o in outcomes), ""))
+
+    def _start_retry(self) -> None:
+        """Retries the deferred targets on a background thread; runs without holding self.inflight."""
+        self._retrying = True
+        self._deferred_at = time.monotonic()
+        job = {"retry": True, "items": list(self.deferred)}
+        threading.Thread(target=self._run_retry, args=(job,), daemon=True).start()
+
+    def _run_retry(self, job: dict) -> None:
+        for item in job["items"]:
+            outcome = self._send_batch_target(item["target"], item["prompt"])
+            outcome["item"] = item
+            job.setdefault("outcomes", []).append(outcome)
+        self.results.put((job, True, ""))
+
+    def _finish_retry(self, job: dict) -> None:
+        """Applies the retry outcomes on the UI thread: sent, busy or failed targets leave the queue."""
+        self._retrying = False
+        done = set()
+        sent = failed = 0
+        for outcome in job.get("outcomes", []):
+            item = outcome["item"]
+            if outcome["deferred"]:
+                continue  # still waiting: stays in the queue.
+            done.add(id(item))
+            if outcome["ok"]:
+                sent += 1
+            else:
+                if not outcome["skipped"]:
+                    failed += 1
+                if item["kind"] == "resume":
+                    self.resumed.discard(item["key"])  # retried on the next activity.
+        self.deferred = [item for item in self.deferred if id(item) not in done]
+        self._deferred_at = time.monotonic()
+        if sent or failed:
+            message = f"Enviado para {sent} da fila" if sent else ""
+            if failed:
+                message += ("; " if message else "") + f"{failed} falharam"
+            self.notify(message)
 
     def _finish_batch(self, job: dict) -> None:
         outcomes = job["outcomes"]
         sent = sum(o["ok"] for o in outcomes)
         copied = sum(o["copied"] for o in outcomes)
-        failed = sum(1 for o in outcomes if not o["ok"] and not o["skipped"])
+        failed = sum(1 for o in outcomes if not o["ok"] and not o["skipped"] and not o["deferred"])
         skipped = sum(o["skipped"] for o in outcomes)
         if job["kind"] == "resume":
             keys = {t["worker_id"]: t["key"] for t in job["targets"]}
             for outcome in outcomes:
+                if outcome["deferred"]:
+                    self.deferred.append({"target": outcome["target"], "prompt": job["prompt"], "kind": job["kind"],
+                                          "key": keys.get(outcome["worker_id"])})
+                    continue
                 if not outcome["ok"]:
                     self.resumed.discard(keys.get(outcome["worker_id"]))  # retried on the next activity.
+            waiting = sum(o["deferred"] for o in outcomes)
+            if waiting:
+                self._deferred_at = time.monotonic()
+                self.notify(f"{waiting} na fila, esperando memoria")
             self.last_resume = (sent, failed)
             content = resume_content(sent, failed)
             if content is not None:
@@ -706,6 +773,9 @@ class Office:
                 job, ok, output = self.results.get_nowait()
             except queue.Empty:
                 return
+            if job.get("retry"):
+                self._finish_retry(job)
+                continue
             self.inflight = False
             if job.get("batch"):
                 self._finish_batch(job)

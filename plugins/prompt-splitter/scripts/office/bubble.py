@@ -64,7 +64,7 @@ def state_text(worker: Worker, workers: list[Worker]) -> str:
         return STATE_TEXT.get(worker.state, worker.state)
     group = {w.index: w for w in workers if w.group == worker.group}
     names = ", ".join(group[i].title if i in group else f"item {i}" for i in worker.after)
-    return f"Estou aguardando {names}" if names else "Estou aguardando"
+    return f"Estou aguardando {names}" if names else "Estou na fila"
 
 
 @lru_cache(maxsize=4096)

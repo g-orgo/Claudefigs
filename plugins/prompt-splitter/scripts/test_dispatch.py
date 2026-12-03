@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dispatch  # noqa: E402
+import slots  # noqa: E402
 import status  # noqa: E402
 
 
@@ -40,11 +41,26 @@ class DispatchBase(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.state_dir = os.path.join(self.tmp, "state")
         self.state_file = os.path.join(self.state_dir, "prompt-splitter.jsonl")
+        meminfo = os.path.join(self.tmp, "meminfo")
+        with open(meminfo, "w", encoding="utf-8") as fh:
+            fh.write("MemTotal: 16280576 kB\nMemAvailable: 16000000 kB\n")
+        pressure = os.path.join(self.tmp, "pressure")
+        with open(pressure, "w", encoding="utf-8") as fh:
+            fh.write("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
         patches = [
             mock.patch.object(dispatch, "STATE_DIR", self.state_dir),
             mock.patch.object(dispatch, "STATE_FILE", self.state_file),
             mock.patch.object(dispatch, "find_parent_transcript", return_value=""),
             mock.patch.object(dispatch, "open_konsole"),
+            mock.patch.object(dispatch, "load_live_agents", return_value={}),
+            mock.patch.object(dispatch, "max_sessions", return_value=5),
+            mock.patch.object(slots, "STATE_DIR", self.state_dir),
+            mock.patch.object(slots, "STATE_FILE", self.state_file),
+            mock.patch.object(slots, "LAUNCHES_FILE", os.path.join(self.state_dir, "launches.json")),
+            mock.patch.object(slots, "LOCK_FILE", os.path.join(self.state_dir, "launch.lock")),
+            mock.patch.object(slots, "CONFIG_PATH", os.path.join(self.tmp, "missing.json")),
+            mock.patch.object(slots, "MEMINFO_PATH", meminfo),
+            mock.patch.object(slots, "PRESSURE_PATH", pressure),
         ]
         self.start = mock.patch.object(dispatch, "start_group", side_effect=self._fake_start).start()
         self.spawn = mock.patch.object(dispatch, "spawn_waiter", return_value="log").start()
@@ -479,6 +495,114 @@ class StatusStateTest(unittest.TestCase):
         self.assertIn(f"{status.PENDING_MARK} 2.1  B  rodando  child-2", lines[3])
         self.assertIn(f"{status.DONE_MARK} 3  C  encerrada  child-3", lines[4])
         self.assertEqual(status.LEGEND, "✓ completo   ○ em andamento ou aguardando")
+
+
+class SlotLimitTest(DispatchBase):
+    def test_limit_launches_four_and_queues_sixteen(self):
+        groups = [{"name": f"g{i}", "prompt": f"p{i}"} for i in range(20)]
+        self.assertEqual(self.run_main(groups, ["--max", "4"]), 0)
+        self.assertEqual(self.start.call_count, 4)
+        queued = [r for r in read_records(self.state_file) if r.get("state") == "waiting"]
+        self.assertEqual(len(queued), 16)
+        self.assertTrue(all(not r.get("after") for r in queued))
+        self.assertEqual(self.spawn.call_args[0][0]["max"], 4)
+        self.assertEqual(len(self.spawn.call_args[0][0]["pending"]), 16)
+
+    def test_waiter_drains_one_per_freed_slot_and_starts_each_once(self):
+        groups = [{"name": f"g{i}", "prompt": f"p{i}"} for i in range(20)]
+        self.run_main(groups, ["--max", "4"])
+        state = self.spawn.call_args[0][0]
+        state_path = os.path.join(self.state_dir, "prompt-splitter-wait-test.json")
+        dispatch.write_state(state_path, state)
+        allowance = {"slots": 0}
+
+        def free(*_args, **_kwargs):
+            if allowance["slots"] > 0:
+                allowance["slots"] -= 1
+                return 1
+            return 0
+
+        def tick(_seconds):
+            allowance["slots"] = 1  # one slot frees between polls
+
+        with mock.patch.object(dispatch, "free_slots", side_effect=free), \
+                mock.patch.object(dispatch.time, "sleep", side_effect=tick), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(dispatch.wait_main(state_path), 0)
+        self.assertEqual(self.start.call_count, 20)
+        ids = [r["id"] for r in read_records(self.state_file) if r.get("state") != "waiting"]
+        self.assertEqual(len(ids), 20)
+        self.assertEqual(len(set(ids)), 20)
+
+    def test_revive_ignores_old_state_files(self):
+        os.makedirs(self.state_dir, exist_ok=True)
+        with open(os.path.join(self.state_dir, "prompt-splitter-wait-old.json"), "w", encoding="utf-8") as fh:
+            json.dump({"pending": [{"index": 1}]}, fh)
+        current = os.path.join(self.state_dir, "prompt-splitter-wait-new.json")
+        with open(current, "w", encoding="utf-8") as fh:
+            json.dump({"v": 2, "pid": None, "pending": [{"index": 1, "after": []}]}, fh)
+        with mock.patch.object(dispatch, "start_waiter_process", return_value="log") as start, \
+                mock.patch.object(sys, "argv", ["dispatch.py", "--revive"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(dispatch.main(), 0)
+        start.assert_called_once_with(current, "new")
+
+
+class ReviveTest(DispatchBase):
+    def write_waiter_state(self, name, **fields):
+        os.makedirs(self.state_dir, exist_ok=True)
+        path = os.path.join(self.state_dir, f"prompt-splitter-wait-{name}.json")
+        state = {"v": 2, "pid": None, "pending": [{"index": 1, "after": []}], "deadline": 0}
+        state.update(fields)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        return path
+
+    def test_revive_resets_an_expired_deadline(self):
+        path = self.write_waiter_state("old-deadline")
+        with mock.patch.object(dispatch, "start_waiter_process", return_value="log"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dispatch.revive_main()
+        with open(path, encoding="utf-8") as fh:
+            deadline = json.load(fh)["deadline"]
+        self.assertGreater(deadline, time.time() + dispatch.WAIT_GIVE_UP_S - 60)
+
+    def test_pid_must_run_the_same_waiter_on_proc(self):
+        proc = os.path.join(self.tmp, "proc")
+        state_path = os.path.join(self.state_dir, "prompt-splitter-wait-x.json")
+        cases = {
+            111: b"python3\0/x/dispatch.py\0--wait\0" + os.path.abspath(state_path).encode() + b"\0",
+            222: b"bash\0-c\0sleep 1000\0",
+            333: b"python3\0/x/dispatch.py\0--wait\0/other/state.json\0",
+        }
+        for pid, cmd in cases.items():
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as fh:
+                fh.write(cmd)
+        with mock.patch.object(dispatch, "PROC_DIR", proc):
+            self.assertTrue(dispatch.pid_alive(111, state_path))
+            self.assertFalse(dispatch.pid_alive(222, state_path))  # reused pid, other program
+            self.assertFalse(dispatch.pid_alive(333, state_path))  # waiter of another queue
+            self.assertFalse(dispatch.pid_alive(444, state_path))  # no such process
+            self.assertFalse(dispatch.pid_alive(None, state_path))
+
+    def test_pid_falls_back_to_signal_without_proc(self):
+        with mock.patch.object(dispatch, "PROC_DIR", os.path.join(self.tmp, "no-proc")):
+            self.assertTrue(dispatch.pid_alive(os.getpid(), "any"))
+
+    def test_quick_double_revive_starts_one_waiter(self):
+        path = self.write_waiter_state("twice")
+        fake = mock.Mock(pid=4242)
+        alive = lambda pid, _path: pid == 4242  # noqa: E731
+        with mock.patch.object(dispatch.subprocess, "Popen", return_value=fake) as popen, \
+                mock.patch.object(dispatch, "pid_alive", side_effect=alive), \
+                mock.patch.object(sys, "argv", ["dispatch.py", "--revive"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            dispatch.main()
+            dispatch.main()
+        self.assertEqual(popen.call_count, 1)
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["pid"], 4242)
 
 
 if __name__ == "__main__":

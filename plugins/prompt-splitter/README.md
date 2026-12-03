@@ -76,6 +76,23 @@ Opções: `--demo` mostra splits de exemplo; `--snapshot arquivo.png --size 200x
 
 Dentro de uma sala, o que você digita vai só para a sessão pai da sala (a que criou os itens), retomada com `claude --bg --resume`. A mensagem chega com a instrução de executar o pedido com um ou mais operadores novos dentro daquela sessão, sem criar sessões novas, sem dividir pelo prompt-splitter e sem repassar aos itens. O destino aparece como "Para: sessao da sala: <título> (novo operador)". Os itens da sala nunca recebem a mensagem nem são retomados por ela. Sala sem sessão pai não envia e mantém o rascunho. Se a sessão pai estiver registrada em segundo plano e parada (bloqueada, concluída, ociosa), o escritório a para antes de retomar, para que continue com o mesmo id e nunca em uma cópia; se ela estiver rodando naquele momento, o envio é recusado ("A sessao da sala esta rodando: envie quando ela parar") e o rascunho fica na caixa. Retomar itens parados pelo limite de uso continua automático (aviso de retomada).
 
+### Limite de sessões simultâneas
+
+O dispatch não abre todas as sessões de uma vez. Ele calcula quantas cabem na memória e inicia só essas; o resto aparece como "na fila" e começa sozinho conforme as vagas se liberam. O limite é global, somando todos os grupos de split. No automático, ele é o menor entre metade das threads da CPU e metade da RAM dividida por 1500 MB (em um PC de 16 GB com 12 threads, dá 5). Se a RAM disponível menos uma reserva não couber mais uma sessão de 1500 MB, menos sessões são abertas. Com pressão de memória no kernel (PSI some avg10 >= 10), nada novo é iniciado.
+
+Configuração opcional em `~/.claude/prompt-splitter.json`:
+
+- `max_sessions`: inteiro >= 1 ou `"auto"` (padrão).
+- `session_mb`: memória estimada por sessão (padrão 1500).
+- `reserve_mb`: reserva livre mantida (padrão, o maior entre 2048 e 15% da RAM).
+
+Flags do `dispatch.py`:
+
+- `--max N`: troca o máximo por um número só nessa execução.
+- `--revive`: reinicia as filas cujo waiter morreu (reboot ou crash). Vale só para filas criadas a partir da versão 0.14.0.
+
+Quando o escritório retoma várias sessões depois de um limite de uso, vale o mesmo máximo: o que não couber aparece como "N na fila, esperando memoria" e é tentado de novo a cada 15 s.
+
 ### Limite de uso
 
 Quando um split para por causa do limite de uso do Claude (o de 5 horas, o da sessão ou o semanal), o escritório abre um aviso no estilo do escritório, com quantos pararam e quando o limite volta. Depois que o limite é liberado, o visualizador continua esses splits sozinho. A retomada acontece na primeira vez que você voltar ao escritório: apertando qualquer tecla ou clicando, mudando entre o hall, as salas e o depósito, trocando o foco para o terminal ou abrindo o visualizador. Nesse momento aparece o aviso "Continue de onde parou: o limite de uso foi liberado.".

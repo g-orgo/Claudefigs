@@ -1,16 +1,29 @@
 """Tests for the room send (only to the room's parent session, never a broadcast) and the batch job of the office viewer, with a mock sender."""
+import contextlib
 import os
 import sys
 import time
+import types
 import unittest
 from datetime import datetime
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+try:
+    import slots  # noqa: F401,E402  (scripts/slots.py may still be in progress; the gate is patched below anyway)
+except ImportError:
+    slots = types.ModuleType("slots")
+    slots.free_slots = lambda agents, records, now=None, limit=None: 0
+    slots.note_launch = lambda session_id: None
+    slots.launch_lock = contextlib.nullcontext
+    slots.load_live_agents = lambda: {}
+    slots.load_records = lambda: []
+    sys.modules["slots"] = slots
+
 from office.model import Worker  # noqa: E402
 from office import notice  # noqa: E402
-from office.office import Office  # noqa: E402
+from office.office import DEFERRED_RETRY_S, Office  # noqa: E402
 
 
 def make(wid, state="done", session="abc", attachable=False, parent="p1"):
@@ -186,10 +199,6 @@ class NoticeTest(unittest.TestCase):
         office.render()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 RESUME_PROMPT = "Continue de onde parou: o limite de uso foi liberado."
 HOUR = 3600 * 1000
 
@@ -206,12 +215,41 @@ def limited(wid, limit="5-hour", at=None, reset=0.0, state="done", session="abc"
     return worker
 
 
+class FakeSlots:
+    """Stands in for scripts/slots.py: each launch takes one free slot."""
+
+    def __init__(self, free: int, known: bool = True):
+        self.free = free
+        self.known = known
+
+    def free_slots(self, agents, records, now=None, limit=None) -> int:
+        return self.free
+
+    def note_launch(self, session_id: str) -> None:
+        self.free -= 1
+
+    def load_live_agents(self):
+        return {} if self.known else None
+
+
+def patch_gate(testcase, free: int = 99, known: bool = True) -> FakeSlots:
+    fake = FakeSlots(free, known)
+    patches = {"free_slots": fake.free_slots, "note_launch": fake.note_launch, "load_live_agents": fake.load_live_agents,
+               "load_records": lambda: [], "launch_lock": contextlib.nullcontext}
+    for name, new in patches.items():
+        patcher = mock.patch(f"office.office.{name}", new=new)
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+    return fake
+
+
 class LimitResumeTest(unittest.TestCase):
     def office(self, workers=(), code=0, demo=False):
         sender = mock.Mock(return_value=(code, ""))
         patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
         patch.start()
         self.addCleanup(patch.stop)
+        patch_gate(self)  # no real RAM registry or state file
         office = Office(200, 60, sender=sender, demo=demo)
         office.workers = list(workers)  # direct, so the first-set_workers trigger stays out of these tests.
         return office, sender
@@ -293,6 +331,131 @@ class LimitResumeTest(unittest.TestCase):
         self.assertEqual(sender.call_count, 1)
 
 
+class SlotGateTest(unittest.TestCase):
+    def office(self, count=5, free=2, known=True):
+        patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
+        patch.start()
+        self.addCleanup(patch.stop)
+        fake = patch_gate(self, free, known)
+        sender = mock.Mock(return_value=(0, ""))
+        office = Office(200, 60, sender=sender)
+        office.workers = [limited(f"w{i}", reset=now_ms() - 1, session=f"s{i}") for i in range(count)]
+        office.notify = mock.Mock()
+        return office, sender, fake
+
+    def drain_batch(self, office):
+        item = office.results.get(timeout=5)
+        office.results.put(item)
+        office.drain()
+
+    def sent_ids(self, sender):
+        return [c.args[0][3] for c in sender.call_args_list]
+
+    def test_five_targets_two_slots_send_two_and_defer_three(self):
+        office, sender, _ = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(len(office.deferred), 3)
+        self.assertEqual(office.last_resume, (2, 0))
+        office.notify.assert_called_with("3 na fila, esperando memoria")
+
+    def test_deferred_go_out_once_each_when_slots_free(self):
+        office, sender, fake = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        fake.free = 5
+        office._start_retry()
+        self.drain_batch(office)
+        self.assertEqual(sender.call_count, 5)
+        self.assertEqual(len(set(self.sent_ids(sender))), 5)  # nothing sent twice
+        self.assertEqual(office.deferred, [])
+        office.user_active()  # resumed keys keep the batch from picking them up again
+        self.assertEqual(sender.call_count, 5)
+
+    def test_retry_without_free_slot_keeps_targets_queued(self):
+        office, sender, fake = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        fake.free = 0
+        office._start_retry()
+        self.drain_batch(office)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(len(office.deferred), 3)  # no duplicate deferral
+
+    def test_agents_none_defers_all(self):
+        office, sender, _ = self.office(count=5, free=2, known=False)
+        office.user_active()
+        self.drain_batch(office)
+        sender.assert_not_called()
+        self.assertEqual(len(office.deferred), 5)
+        self.assertEqual(office.last_resume, (0, 0))
+        office.notify.assert_called_with("5 na fila, esperando memoria")
+
+    def test_inflight_is_released_with_deferred_pending(self):
+        office, _, _ = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        self.assertFalse(office.inflight)
+        self.assertEqual(len(office.deferred), 3)
+
+    def test_busy_target_on_retry_is_dropped(self):
+        office, sender, fake = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        for worker in office.workers:
+            if worker.id in {item["target"]["worker_id"] for item in office.deferred}:
+                worker.state = "working"
+                break
+        fake.free = 5
+        office._start_retry()
+        self.drain_batch(office)
+        self.assertEqual(sender.call_count, 4)
+        self.assertEqual(office.deferred, [])
+
+    def test_target_skipped_in_first_batch_leaves_resumed(self):
+        office, sender, _ = self.office(count=5, free=5)
+        first = office.workers[0]
+        key = (first.id, first.limit_at_ms)
+        with mock.patch.object(office, "_busy", side_effect=lambda wid: wid == first.id):
+            office.user_active()
+            self.drain_batch(office)
+        self.assertEqual(sender.call_count, 4)
+        self.assertNotIn(key, office.resumed)
+        self.assertEqual(office.last_resume, (4, 0))
+
+    def test_target_skipped_on_retry_leaves_resumed(self):
+        office, sender, fake = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        target_id = office.deferred[0]["target"]["worker_id"]
+        worker = next(w for w in office.workers if w.id == target_id)
+        key = (worker.id, worker.limit_at_ms)
+        self.assertIn(key, office.resumed)  # deferred keys stay reserved while waiting
+        fake.free = 5
+        with mock.patch.object(office, "_busy", side_effect=lambda wid: wid == target_id):
+            office._start_retry()
+            self.drain_batch(office)
+        self.assertNotIn(key, office.resumed)
+        self.assertEqual(office.deferred, [])
+
+    def test_step_starts_retry_after_deferred_retry_interval(self):
+        office, _, _ = self.office(count=5, free=2)
+        office.user_active()
+        self.drain_batch(office)
+        office.demo = False
+        office.workers = []  # no scene actors needed: only the retry trigger is under test
+        office._deferred_at = 100.0
+        with mock.patch.object(office, "_start_retry") as start, \
+                mock.patch("office.office.time.monotonic", return_value=100.0 + DEFERRED_RETRY_S - 1):
+            office.step()
+        start.assert_not_called()
+        with mock.patch.object(office, "_start_retry") as start, \
+                mock.patch("office.office.time.monotonic", return_value=100.0 + DEFERRED_RETRY_S):
+            office.step()
+        start.assert_called_once()
+
+
 class FocusKeysTest(unittest.TestCase):
     def test_focus_tokens_are_single_keys(self):
         import claude_office
@@ -303,3 +466,7 @@ class FocusKeysTest(unittest.TestCase):
         import claude_office
         keys = claude_office.keys_of("\x1b[")
         self.assertTrue(claude_office.PARTIAL.fullmatch(keys[-1]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -493,7 +493,7 @@ export function rowColor(child: ChildRow, colors: Map<string, string>): string {
 // Suffix of a waiting item: the labels of the items it waits on, looked up in its own group.
 export function waitingText(child: ChildRow, siblings: ChildRow[]): string {
   const labels = child.after.map(i => siblings.find(k => k.index === i)?.label ?? `item ${i}`)
-  return `aguardando ${labels.join(', ')}`
+  return labels.length ? `aguardando ${labels.join(', ')}` : 'na fila'
 }
 
 // State suffix of an item row: what it does now, or why it is not finished.

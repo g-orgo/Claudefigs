@@ -255,8 +255,12 @@ def print_group(group_id: str, recs: list[dict], agents: dict) -> None:
         # Records written before chains have no label: fall back to the execution index.
         label = str(rec.get("label") or (index if isinstance(index, int) else "?"))
         if rec.get("state") == "waiting":
-            deps = ", ".join(labels.get(dep, "?") for dep in rec.get("after") or [])
-            status, complete = f"aguardando {deps}", False
+            after = rec.get("after") or []
+            if after:
+                deps = ", ".join(labels.get(dep, "?") for dep in after)
+                status, complete = f"aguardando {deps}", False
+            else:
+                status, complete = "na fila", False
         else:
             status, complete = item_state(rec, agents)
         mark = DONE_MARK if complete else PENDING_MARK

@@ -28,12 +28,24 @@ import sys
 import time
 import uuid
 
+from slots import (
+    free_slots,
+    is_busy,
+    launch_lock,
+    load_config,
+    load_live_agents,
+    load_records,
+    max_sessions,
+    note_launch,
+)
+
 STATE_DIR = os.path.expanduser("~/.claude/state")
 STATE_FILE = os.path.join(STATE_DIR, "prompt-splitter.jsonl")
 PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]
 # "backgrounded · <id> · <name>" (middle dot U+00B7)
 BG_RE = re.compile(r"backgrounded\s*·\s*(\S+)\s*·\s*(\S+)")
 POLL_INTERVAL_S = 15
+PROC_DIR = "/proc"
 # Same grace as the mod's isRunning: a missing agent counts as ended after this many seconds.
 MISSING_GRACE_S = 90
 # A just-launched item may not report "working" yet, so it never counts as ended this early.
@@ -185,24 +197,6 @@ def find_parent_transcript(parent: str | None) -> str:
     return os.path.abspath(matches[0]) if matches else ""
 
 
-def load_records() -> list[dict]:
-    """Return every dispatch record of the state file, skipping unreadable lines."""
-    try:
-        with open(STATE_FILE, encoding="utf-8") as fh:
-            lines = fh.readlines()
-    except OSError:
-        return []
-    out = []
-    for line in lines:
-        try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(value, dict) and value.get("group"):
-            out.append(value)
-    return out
-
-
 def last_per_index(records: list[dict]) -> dict[int, dict]:
     """The last record of each item index (a launched item follows its waiting record)."""
     out: dict[int, dict] = {}
@@ -261,7 +255,7 @@ def refresh_existing(state: dict) -> None:
     wanted = [i for i in state.get("existing") or [] if str(i) not in state["launched"]]
     if not wanted:
         return
-    slots = last_per_index([r for r in load_records() if r.get("group") == state["common"]["group"]])
+    slots = last_per_index([r for r in load_records(STATE_FILE) if r.get("group") == state["common"]["group"]])
     for index in wanted:
         rec = slots.get(index)
         if rec is None or rec.get("state") == "waiting":
@@ -313,20 +307,8 @@ def item_ended(agent: dict | None, started: float, now: float) -> bool:
     if now - started < MIN_RUN_S:
         return False
     if agent is not None:
-        return not (agent.get("status") == "busy" or agent.get("state") == "working")
+        return not is_busy(agent)
     return now - started > MISSING_GRACE_S
-
-
-def load_live_agents() -> dict | None:
-    """Return {id: agent} from `claude agents --json --all`, or None when the list cannot be read."""
-    try:
-        proc = subprocess.run(["claude", "agents", "--json", "--all"], capture_output=True, text=True, timeout=60)
-        data = json.loads(proc.stdout or "[]")
-    except Exception as exc:
-        print(f"Could not read `claude agents --json --all`: {exc}", file=sys.stderr)
-        return None
-    items = data if isinstance(data, list) else data.get("agents", [])
-    return {item["id"]: item for item in items if isinstance(item, dict) and item.get("id")}
 
 
 def dep_ended(state: dict, dep: int, agents: dict, now: float) -> bool:
@@ -352,33 +334,113 @@ def launch_waiting(state: dict, item: dict) -> None:
     if session_id is None:
         print(f"No session id for '{session_name(group)}'; its dependents are released.", file=sys.stderr)
         return
+    note_launch(session_id)
     record({"id": session_id, **base_fields(item, started, state["common"])})
     if state["view"] == "konsole":
         open_konsole(session_id)
 
 
+def write_state(path: str, state: dict) -> None:
+    """Persist the waiter state atomically, so a crash never leaves a half-written file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, path)
+
+
+def try_launch(state: dict, item: dict, agents: dict, agents_at: float) -> bool:
+    """Launch one waiting item if its dependencies ended and a slot is free. Runs under the launch lock."""
+    now = time.time()
+    with launch_lock():
+        if not all(dep_ended(state, dep, agents, now) for dep in item["after"]):
+            return False
+        if free_slots(agents, load_records(STATE_FILE), now=agents_at, limit=state.get("max")) < 1:
+            return False
+        launch_waiting(state, item)
+        return True
+
+
 def wait_main(path: str) -> int:
-    """Poll the live agents and launch each waiting group once all its dependencies ended."""
+    """Poll the live agents and launch waiting items in pending order, one per free slot."""
     with open(path, encoding="utf-8") as fh:
         state = json.load(fh)
+    state["v"] = 2
+    state["pid"] = os.getpid()
+    write_state(path, state)
     print(f"Waiter started with {len(state['pending'])} waiting group(s).", file=sys.stderr)
     while state["pending"]:
         if time.time() > state["deadline"]:
             print(f"Gave up after 12 h; {len(state['pending'])} group(s) never started.", file=sys.stderr)
             return 1
         refresh_existing(state)
+        agents_at = time.time()  # taken before the read: the snapshot may take a while
         agents = load_live_agents()
         if agents is not None:
-            now = time.time()
-            still = []
-            for item in state["pending"]:
-                if all(dep_ended(state, dep, agents, now) for dep in item["after"]):
-                    launch_waiting(state, item)
-                else:
-                    still.append(item)
-            state["pending"] = still
+            for item in list(state["pending"]):
+                if try_launch(state, item, agents, agents_at):
+                    state["pending"].remove(item)
+                    state["deadline"] = time.time() + WAIT_GIVE_UP_S
+                    write_state(path, state)
         if state["pending"]:
             time.sleep(POLL_INTERVAL_S)
+    return 0
+
+
+def pid_alive(pid, state_path: str) -> bool:
+    """True only when pid is a live waiter for state_path (a reused pid running something else is not one)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.path.isdir(PROC_DIR):
+        try:
+            with open(os.path.join(PROC_DIR, str(pid), "cmdline"), "rb") as fh:
+                argv = fh.read().split(b"\0")
+        except OSError:
+            return False
+        return b"--wait" in argv and os.path.abspath(state_path).encode() in argv
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def set_waiter_pid(state_path: str, pid: int) -> None:
+    """Record the pid of a waiter right after it starts, so a revive never starts a second one."""
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if isinstance(state, dict):
+        state["pid"] = pid
+        write_state(state_path, state)
+
+
+def revive_main() -> int:
+    """Restart a waiter for each v2 state file that still has pending items and whose waiter is dead."""
+    revived = []
+    with launch_lock():
+        for path in sorted(glob.glob(os.path.join(STATE_DIR, "prompt-splitter-wait-*.json"))):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(state, dict) or state.get("v") != 2 or not state.get("pending"):
+                continue
+            if pid_alive(state.get("pid"), path):
+                continue
+            group_id = os.path.basename(path)[len("prompt-splitter-wait-"):-len(".json")]
+            state["deadline"] = time.time() + WAIT_GIVE_UP_S  # a long downtime must not expire the queue at once
+            write_state(path, state)
+            start_waiter_process(path, group_id)
+            revived.append(f"{group_id} ({len(state['pending'])} item(s))")
+    if revived:
+        print("Waiter reiniciado para: " + ", ".join(revived) + ".")
+    else:
+        print("Nenhuma fila pendente para reiniciar.")
     return 0
 
 
@@ -388,20 +450,25 @@ def spawn_waiter(state: dict, group_id: str) -> str:
     """Write the waiter state file and start one detached waiter for this run."""
     os.makedirs(STATE_DIR, exist_ok=True)
     state_path = os.path.join(STATE_DIR, f"prompt-splitter-wait-{group_id}.json")
-    with open(state_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
+    write_state(state_path, state)
+    return start_waiter_process(state_path, group_id)
+
+
+def start_waiter_process(state_path: str, group_id: str) -> str:
+    """Start one detached waiter reading state_path; returns its log path."""
     log_path = os.path.join(STATE_DIR, f"prompt-splitter-waiter-{group_id}.log")
     env = dict(os.environ, CLAUDE_SPLIT_CHILD="1")
     env.pop("CLAUDE_CODE_SESSION_ID", None)
     with open(log_path, "a", encoding="utf-8") as log:
-        subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--wait", state_path],
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--wait", os.path.abspath(state_path)],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+    set_waiter_pid(state_path, proc.pid)
     return log_path
 
 
@@ -425,10 +492,20 @@ def main() -> int:
     target_opts.add_argument(
         "--new-group", action="store_true", help="Start a new split group even if this session already has one."
     )
+    parser.add_argument(
+        "--max", type=int, default=None, metavar="N", help="Override the launch limit for this dispatch (N >= 1)."
+    )
+    parser.add_argument(
+        "--revive", action="store_true", help="Restart waiters for queues whose waiter process is gone."
+    )
     parser.add_argument("--wait", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.max is not None and args.max < 1:
+        parser.error("--max must be an integer >= 1")
     if args.wait:
         return wait_main(args.wait)
+    if args.revive:
+        return revive_main()
     if not args.plan:
         parser.error("plan.json is required")
     session = args.parent or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
@@ -481,36 +558,59 @@ def main() -> int:
             "parent_cwd": os.getcwd(),
             "batch": batch,
         }
+    limit = args.max or max_sessions(load_config())
+    agents_at = time.time()  # taken before the read: the snapshot may take a while
+    agents = load_live_agents()  # None when unreadable: everything is queued for the waiter
     rows = []  # (item, session name, id or status)
     launched: dict[str, dict] = {}
     pending: list[dict] = []
-    for item in items:
-        index = item["index"]
-        group = item["group"]
-        started = dt.datetime.now(dt.timezone.utc).isoformat()
-        name = session_name(group)
-        if item["after"]:
-            record({
-                "id": f"wait-{group_id}-{index}",  # indices never repeat inside a group
-                "state": "waiting",
-                **base_fields(item, started, common),
-            })
-            pending.append(item)
-            rows.append((item, name, "aguardando"))
-            continue
-        session_id, name = start_group(group, cwd, args.permission_mode, parent=parent)
-        if session_id is None:
-            launched[str(index)] = {"id": None, "started": time.time()}
-            rows.append((item, name, "-"))
-            continue
-        launched[str(index)] = {"id": session_id, "started": time.time()}
-        record({"id": session_id, **base_fields(item, started, common)})
-        if args.view == "konsole":
-            open_konsole(session_id)
-        rows.append((item, name, session_id))
+    queued = 0
+    launched_now = 0
+    with launch_lock():
+        for item in items:
+            index = item["index"]
+            group = item["group"]
+            started = dt.datetime.now(dt.timezone.utc).isoformat()
+            name = session_name(group)
+            if item["after"]:
+                record({
+                    "id": f"wait-{group_id}-{index}",  # indices never repeat inside a group
+                    "state": "waiting",
+                    **base_fields(item, started, common),
+                })
+                pending.append(item)
+                rows.append((item, name, "aguardando"))
+                continue
+            if agents is None or free_slots(agents, load_records(STATE_FILE), now=agents_at, limit=limit) < 1:
+                # No free slot now: keep it queued (no dependencies) for the waiter.
+                queued_item = {**item, "after": []}
+                record({
+                    "id": f"wait-{group_id}-{index}",
+                    "state": "waiting",
+                    **base_fields(queued_item, started, common),
+                })
+                pending.append(queued_item)
+                queued += 1
+                rows.append((item, name, "na fila"))
+                continue
+            session_id, name = start_group(group, cwd, args.permission_mode, parent=parent)
+            if session_id is None:
+                launched[str(index)] = {"id": None, "started": time.time()}
+                rows.append((item, name, "-"))
+                continue
+            launched[str(index)] = {"id": session_id, "started": time.time()}
+            launched_now += 1
+            note_launch(session_id)
+            record({"id": session_id, **base_fields(item, started, common)})
+            if args.view == "konsole":
+                open_konsole(session_id)
+            rows.append((item, name, session_id))
 
     if pending:
         state = {
+            "v": 2,
+            "pid": None,
+            "max": limit,
             "common": common,
             "permission_mode": args.permission_mode,
             "view": args.view,
@@ -519,8 +619,15 @@ def main() -> int:
             "pending": pending,
             "existing": existing,
         }
-        log_path = spawn_waiter(state, run_key)
-        print(f"{len(pending)} group(s) wait for others; a background waiter launches them (log: {log_path}).")
+        with launch_lock():
+            spawn_waiter(state, run_key)
+        if queued:
+            print(
+                f"{launched_now} iniciados, {queued} na fila (limite de {limit} sessoes ao mesmo tempo, "
+                "ou menos se faltar memoria); os da fila comecam sozinhos."
+            )
+        if len(pending) > queued:
+            print(f"{len(pending) - queued} grupo(s) aguardam os anteriores; o waiter os inicia quando estiverem prontos.")
 
     if target:
         first, last = items[0]["label"], items[-1]["label"]

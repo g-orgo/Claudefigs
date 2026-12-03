@@ -36,6 +36,7 @@ import {
   tailWindow,
   transcriptLines,
   treeText,
+  waitingText,
   type ChildRow,
   type LiveAgent,
 } from './register'
@@ -414,6 +415,16 @@ test('a waiting child is not running and keeps its group from being delivered', 
   expect(readyGroups(rows.filter(r => r.index === 1), [])).toEqual(['g'])
   expect(readyGroups(rows, [])).toEqual([])
   expect(statusText(rows)).toBe('Splits: 0 rodando, 1 aguardando, 1 encerradas (/splits abre o painel)')
+})
+
+test('a waiting item with no dependencies reads "na fila"', () => {
+  const records = parseRecords(
+    `{"id":"wait-g-2","name":"s2","cwd":"/w","started":${NOW - 600_000},"parent":"me","group":"g","index":2,"total":2,"state":"waiting","after":[],"title":"Dois"}`,
+  )
+  const rows = buildRows(records, [], 'me', NOW)
+  const row = rows.find(r => r.index === 2)
+  expect(row).toBeDefined()
+  expect(waitingText(row!, rows)).toBe('na fila')
 })
 
 test('treeText lists waiting items with their dependencies and never writes "de"', () => {
