@@ -1,29 +1,59 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { progressSummary, progressText, weavePrompt } from './register'
+import { DONE_MARK, mergeSteps, PENDING_MARK, progressHistory, progressOf, progressSummary, trackSteps, weavePrompt } from './register'
 
 // The "Progresso atual" text at the bottom of the list: what every running item is doing now.
 
-const says = (text: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } })
-const calls = (name: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name }] } })
-const asks = (text: string) => JSON.stringify({ type: 'user', message: { content: text } })
-const result = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } })
+let n = 0
+const line = (type: string, content: unknown) =>
+  JSON.stringify({ type, uuid: `u${++n}`, timestamp: new Date(n * 1000).toISOString(), message: { content } })
+const says = (text: string) => line('assistant', [{ type: 'text', text }])
+const calls = (name: string, input = {}) => line('assistant', [{ type: 'tool_use', name, input }])
+const asks = (text: string) => line('user', text)
+const result = () => line('user', [{ type: 'tool_result', content: 'ok' }])
 
-const item = (id: string, title: string, text: string) => ({ id, itemLabel: id, title, text })
+const of = (...lines: string[]) => progressOf(trackSteps(lines.join('\n')))
+const item = (id: string, title: string, text: string, done: { at: number; text: string }[] = []) => ({ id, itemLabel: id, title, text, done })
 
-test('progressText takes the last reply, past tool calls, results and a cut first line', () => {
-  expect(progressText(['"cut":1}', asks('faca'), says('Antes.'), says('Corrijo  o\nmock.'), calls('Bash'), result].join('\n'))).toBe('Corrijo o mock.')
+test('progressOf takes the last reply as current, past tool calls, results and a cut first line', () => {
+  const got = of('"cut":1}', asks('faca'), says('Antes.'), says('Corrijo  **o**\n`mock`.'), calls('Bash'), result())
+  expect(got.text).toBe('Corrijo o mock.')
+  expect(got.done.map(d => d.text).join('|')).toBe('Antes.')
 })
 
-test('progressText ignores replies above a newer prompt and falls back to the activity', () => {
-  expect(progressText([says('Pronto.'), asks('agora outro'), calls('Read'), result].join('\n'))).toBe('Lendo arquivos.')
-  expect(progressText([says('Pronto.'), asks('agora outro')].join('\n'))).toBe('Comecando agora.')
-  expect(progressText('')).toBe('Comecando agora.')
+test('progressOf: replies above a newer prompt are history, and the activity is the current step', () => {
+  const got = of(says('Pronto.'), asks('agora outro'), calls('Read'), result())
+  expect(got.text).toBe('Lendo arquivos.')
+  expect(got.done.map(d => d.text).join('|')).toBe('Pronto.')
+  expect(of(asks('agora')).text).toBe('Comecando agora.')
+  expect(of('').text).toBe('Comecando agora.')
 })
 
-test('progressText cuts a long reply at a whole word', () => {
-  const text = progressText(says('palavra '.repeat(200)))
-  expect(text.length <= 603 && text.endsWith('palavra...')).toBe(true)
+test('progressOf keeps the last five replies and completes a quiet session with its concrete steps', () => {
+  const many = of(calls('Write', { file_path: '/w/x.ts' }), ...[1, 2, 3, 4, 5, 6, 7].map(i => says(`M${i}.`)))
+  expect(many.done.map(d => d.text).join('|')).toBe('M2.|M3.|M4.|M5.|M6.')
+  const quiet = of(says('Um.'), calls('Edit', { file_path: '/w/a.ts' }), calls('Bash'), calls('Edit', { file_path: '/w/a.ts' }), calls('Agent', { description: 'Footer' }), says('Dois.'))
+  expect(quiet.text).toBe('Dois.')
+  expect(quiet.done.map(d => d.text).join('|')).toBe('Um.|Editou a.ts|Delegou a um subagent: Footer')
+})
+
+test('mergeSteps drops the overlap of two reads and keeps replies buried under many calls', () => {
+  const first = [says('Um.'), calls('Bash')]
+  const steps = mergeSteps(trackSteps(first.join('\n')), trackSteps([first[1], ...Array.from({ length: 200 }, () => calls('Bash'))].join('\n')))
+  expect(steps.filter(s => s.kind === 'reply').length).toBe(1)
+  expect(new Set(steps.map(s => s.key)).size).toBe(steps.length)
+  expect(steps.length < 60).toBe(true)
+})
+
+test('progressHistory interleaves the items by time with their labels and drops the oldest lines that do not fit', () => {
+  const a = item('1', 'Login', 'x', [{ at: 1, text: 'A1.' }, { at: 4, text: 'A2.' }])
+  const b = item('2', 'Footer', 'y', [{ at: 2, text: 'B1.' }])
+  expect(progressHistory([a, b], 20, 50).join('|')).toBe(`${DONE_MARK} 1 A1.|${DONE_MARK} 2 B1.|${DONE_MARK} 1 A2.`)
+  expect(progressHistory([a], 20, 50).join('|')).toBe(`${DONE_MARK} A1.|${DONE_MARK} A2.`)
+  expect(progressHistory([a, b], 1, 50).join('|')).toBe(`${DONE_MARK} 1 A2.`)
+  expect(progressHistory([a, b], 0, 50).length).toBe(0)
+  const long = item('1', 'Login', 'x', [{ at: 1, text: `Uma frase inteira que cabe. ${'resto '.repeat(40)}` }])
+  expect(progressHistory([long], 20, 50).join('|')).toBe(`${DONE_MARK} Uma frase inteira que cabe.`)
 })
 
 test('progressSummary: nothing, one item verbatim, several joined', () => {
@@ -56,7 +86,7 @@ async function session($: any, on: any, ids: string[], answer: () => any) {
   on('fs.read', (_: any, e: any) => {
     if (e.path.endsWith('prompt-splitter.jsonl')) return { value: ids.map((id, i) => record(id, i + 1, titles[id] ?? id)).join('\n') }
     const id = ids.find(i => e.path.includes(i))
-    return { value: id ? says(`Mexendo em ${titles[id]}.`) : '' }
+    return { value: id ? [says(`Li ${titles[id]}.`), says(`Mexendo em ${titles[id]}.`)].join('\n') : '' }
   })
   const agents = ids.map(id => ({ id, sessionId: `${id}-full`, status: 'busy', state: 'working', cwd: '/w' }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(agents), stderr: '' } }))
@@ -78,7 +108,8 @@ test('one running item shows its own words and never calls the model', async ($,
   await clock.advance(3000)
   await clock.advance(3000)
   expect((await ui.find({ type: 'Text', text: /Progresso atual/ }))?.text).toBe('Progresso atual (1)')
-  expect((await ui.find({ type: 'Text', text: /^Mexendo/ }))?.text).toBe('Mexendo em Login.')
+  expect((await ui.find({ type: 'Text', text: /Mexendo/ }))?.text).toBe(`${PENDING_MARK} Mexendo em Login.`)
+  expect((await ui.find({ type: 'Text', text: /Li Login/ }))?.text).toBe(`${DONE_MARK} Li Login.`)
   expect(asked.length).toBe(0)
   await ui.unmount()
 })
@@ -86,7 +117,8 @@ test('one running item shows its own words and never calls the model', async ($,
 test('several running items show the joint text, asked once while nothing changes', async ($, on) => {
   const { asked, clock, ui } = await session($, on, ['aaaaaaaa', 'bbbbbbbb'], () => ({ isAnswered: true, text: 'Enquanto mexo no login, monto o footer.', usage, model: 'haiku' }))
   for (let i = 0; i < 12; i++) await clock.advance(3000)
-  expect((await ui.find({ type: 'Text', text: /^Enquanto/ }))?.text).toBe('Enquanto mexo no login, monto o footer.')
+  expect((await ui.find({ type: 'Text', text: /Enquanto mexo/ }))?.text).toBe(`${PENDING_MARK} Enquanto mexo no login, monto o footer.`)
+  expect((await ui.find({ type: 'Text', text: /Li Footer/ }))?.text).toBe(`${DONE_MARK} 2 Li Footer.`)
   expect(asked.length).toBe(1)
   await ui.unmount()
 })
@@ -94,7 +126,7 @@ test('several running items show the joint text, asked once while nothing change
 test('a failed model call keeps the plain joined text and is retried at the throttled pace', async ($, on) => {
   const { asked, clock, ui } = await session($, on, ['aaaaaaaa', 'bbbbbbbb'], () => ({ isAnswered: false, reason: 'aborted', usage }))
   for (let i = 0; i < 12; i++) await clock.advance(3000)
-  expect((await ui.find({ type: 'Text', text: /^Em "Login"/ }))?.text).toBe('Em "Login": Mexendo em Login. Enquanto isso, em "Footer": Mexendo em Footer.')
+  expect((await ui.find({ type: 'Text', text: /Em "Login"/ }))?.text).toBe(`${PENDING_MARK} Em "Login": Mexendo em Login. Enquanto isso, em "Footer": Mexendo em Footer.`)
   expect(asked.length > 0 && asked.length <= 2).toBe(true)
   await ui.unmount()
 })

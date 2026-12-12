@@ -82,8 +82,11 @@ export type TranscriptView = { id: string; available: boolean; lines: Transcript
 // Detail scroll of the viewed node: rows from the bottom (0 follows the tail); max is the largest useful value.
 export type DetailScroll = { id: string; rows: number; max: number }
 
-// What one running item is doing now: its last reply, or its current activity before the first reply.
-export type ProgressItem = { id: string; itemLabel: string; title: string; text: string }
+// Something a running item already did: an earlier reply, an edited file or a delegated task. at: epoch ms.
+export type ProgressStep = { at: number; text: string }
+
+// What one running item is doing now (its last reply, or its current activity before the first reply) and did before.
+export type ProgressItem = { id: string; itemLabel: string; title: string; text: string; done: ProgressStep[] }
 
 // woven: one text for several items at once, written by the model; ids tells which items it speaks of.
 export type ProgressView = { items: ProgressItem[]; woven?: { ids: string; text: string } }

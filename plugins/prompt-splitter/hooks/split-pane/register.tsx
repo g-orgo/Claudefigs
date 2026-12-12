@@ -9,6 +9,7 @@ import type {
   NodeKind,
   PaneView,
   ProgressItem,
+  ProgressStep,
   ProgressView,
   SplitGroup,
   SplitRecord,
@@ -35,8 +36,14 @@ const MISS_MS = 5 * 60_000
 const CLOSING = 'Revise os resultados acima e responda ao usuario com o resumo.'
 // A running subagent whose files were not touched this long is taken as killed.
 const STALE_MS = 15 * 60_000
-// The progress text reads only the end of each running transcript: they reach many MB.
-const PROGRESS_TAIL_BYTES = 256 * 1024
+// The progress text reads the last TRACK_BYTES of a running transcript once, then only what was added. A read starts
+// OVERLAP_BYTES before the last one's end, so a line that was half written then is read whole.
+const TRACK_BYTES = 16 * 1024 * 1024
+const READ_BYTES = 4 * 1024 * 1024
+const OVERLAP_BYTES = 64 * 1024
+// The history above the current progress: at most this many entries, each clipped to this many rows.
+const HISTORY_MAX = 5
+const HISTORY_ROWS = 2
 const PROGRESS_CLIP = 600
 // The model rewrites the joint progress text at most once per WEAVE_MS.
 const WEAVE_MS = 20_000
@@ -80,7 +87,7 @@ const detailOffset = atom(
 )
 
 const progressAtom = atom({ plugin: 'prompt-splitter', key: 'progress' } as const, { items: [] } as ProgressView, {
-  shape: 'progress-1',
+  shape: 'progress-2',
 })
 
 // Process-local guards: the pane opens once, and a group is never delivered twice at once.
@@ -91,6 +98,8 @@ const inFlight = new Set<string>()
 // True from the pane's first drawing until it closes; nothing is read or asked of the model for a pane nobody sees.
 let drawn = false
 // The last request for a joint progress text: what it was about, when it started and whether it still runs.
+// The steps read so far from each running transcript, by path, and the file size they go up to.
+const tracked = new Map<string, { size: number; steps: TrackedStep[] }>()
 let weave = { key: '', at: 0, isRunning: false }
 // The detail window's last drawn layout: the node shown and how far its transcript can scroll up.
 let layout = { id: '', max: 0 }
@@ -115,11 +124,13 @@ type Entry = {
   type?: unknown
   isMeta?: unknown
   isCompactSummary?: unknown
+  uuid?: unknown
+  timestamp?: unknown
   message?: { content?: unknown }
   customTitle?: unknown
   aiTitle?: unknown
 }
-type Block = { kind: 'text'; text: string } | { kind: 'tool'; name: string }
+type Block = { kind: 'text'; text: string } | { kind: 'tool'; name: string; input?: unknown }
 
 export function slugFor(cwd: string): string {
   return cwd.replace(/[^A-Za-z0-9]/g, '-')
@@ -608,11 +619,11 @@ function blocksOf(content: unknown): Block[] {
   const out: Block[] = []
   for (const block of content as unknown[]) {
     if (typeof block !== 'object' || block === null) continue
-    const b = block as { type?: unknown; text?: unknown; name?: unknown }
+    const b = block as { type?: unknown; text?: unknown; name?: unknown; input?: unknown }
     if (b.type === 'text' && typeof b.text === 'string' && b.text !== '') {
       out.push({ kind: 'text', text: b.text })
     } else if (b.type === 'tool_use' && typeof b.name === 'string') {
-      out.push({ kind: 'tool', name: b.name })
+      out.push({ kind: 'tool', name: b.name, input: b.input })
     }
   }
   return out
@@ -780,26 +791,94 @@ export function finalReply(text: string): string | undefined {
   return undefined
 }
 
-// What a running transcript says it is doing now: the last reply since the last prompt, else the last tool call.
-export function progressText(text: string): string {
-  let activity = ''
-  for (const line of text.split('\n').reverse()) {
+// One entry of a running transcript that tells its progress. 'work' is a concrete step (a file edited, a task handed
+// over); 'tool' is any other call, good only as the current activity; 'prompt' marks where new work was asked.
+export type TrackedStep = { key: string; at: number; kind: 'prompt' | 'reply' | 'work' | 'tool'; text: string }
+
+function workText(name: string, input: unknown): string | undefined {
+  const { file_path: path, description } = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>
+  if ((name === 'Edit' || name === 'Write') && typeof path === 'string') return `Editou ${path.split('/').pop()}`
+  if (name === 'Agent' && typeof description === 'string') return `Delegou a um subagent: ${description}`
+  return undefined
+}
+
+export function trackSteps(text: string): TrackedStep[] {
+  const out: TrackedStep[] = []
+  for (const line of text.split('\n')) {
     const entry = parseEntry(line)
     if (entry?.type !== 'assistant' && entry?.type !== 'user') continue
-    if (entry.type === 'user' && (entry.isMeta || entry.isCompactSummary)) continue
-    const blocks = blocksOf(entry.message?.content)
-    const said = blocks.flatMap(b => (b.kind === 'text' ? [entry.type === 'user' ? stripInjected(b.text) : b.text] : []))
-    const joined = said.join(' ').replace(/\s+/g, ' ').trim()
-    if (entry.type === 'user') {
-      // Replies above a newer prompt belong to work that already ended.
-      if (joined !== '') break
-      continue
-    }
-    if (joined !== '') return clipWords(joined, PROGRESS_CLIP)
-    const tool = blocks.findLast(b => b.kind === 'tool')
-    if (activity === '' && tool?.kind === 'tool') activity = `${activityLabel(tool.name)}.`
+    if (entry.isMeta || entry.isCompactSummary) continue
+    const at = typeof entry.timestamp === 'string' ? toMs(entry.timestamp) : 0
+    blocksOf(entry.message?.content).forEach((block, i) => {
+      const key = `${typeof entry.uuid === 'string' ? entry.uuid : line.length}:${i}`
+      if (block.kind === 'tool') {
+        const work = workText(block.name, block.input)
+        out.push({ key, at, kind: work ? 'work' : 'tool', text: work ?? `${activityLabel(block.name)}.` })
+        return
+      }
+      const said = (entry.type === 'user' ? stripInjected(block.text) : block.text)
+        // The pane shows plain text, so bold and code marks are only noise.
+        .replace(/\*\*|`/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (said !== '') out.push({ key, at, kind: entry.type === 'user' ? 'prompt' : 'reply', text: said })
+    })
   }
-  return activity === '' ? 'Comecando agora.' : activity
+  return out
+}
+
+// Adds the newly read steps to the known ones; the reads overlap, so a step seen before is dropped.
+// Replies are rare and calls are many, so each kind keeps its own number of entries.
+export function mergeSteps(known: TrackedStep[], fresh: TrackedStep[]): TrackedStep[] {
+  const seen = new Set(known.map(s => s.key))
+  const all = [...known, ...fresh.filter(s => !seen.has(s.key))]
+  const kept = new Set([
+    ...all.filter(s => s.kind === 'reply').slice(-10),
+    ...all.filter(s => s.kind === 'work').slice(-40),
+    ...all.filter(s => s.kind === 'prompt').slice(-1),
+    ...all.slice(-40),
+  ])
+  return all.filter(s => kept.has(s))
+}
+
+// What an item does now: the last reply since the last prompt, else the last call. Before it, what it already did:
+// its earlier replies, completed with the concrete steps when it spoke less than HISTORY_MAX times.
+export function progressOf(steps: TrackedStep[]): { text: string; done: ProgressStep[] } {
+  const asked = steps.findLastIndex(s => s.kind === 'prompt')
+  const now = steps.findLast((s, i) => i > asked && s.kind === 'reply')
+  const call = steps.findLast((s, i) => i > asked && (s.kind === 'work' || s.kind === 'tool'))
+  const past = steps.filter(s => s !== now)
+  const replies = past.filter(s => s.kind === 'reply').slice(-HISTORY_MAX)
+  const works = past.filter((s, i) => s.kind === 'work' && past.findLastIndex(o => o.text === s.text) === i)
+  const missing = HISTORY_MAX - replies.length
+  const picked = new Set([...replies, ...(missing > 0 ? works.slice(-missing) : [])])
+  return {
+    text: now ? clipWords(now.text, PROGRESS_CLIP) : (call?.text ?? 'Comecando agora.'),
+    done: past.filter(s => picked.has(s)).map(s => ({ at: s.at, text: clipWords(s.text, PROGRESS_CLIP) })),
+  }
+}
+
+// The whole sentences that fit, so a history line reads complete; the first one is cut when even it is too long.
+function clipSentences(text: string, max: number): string {
+  if (text.length <= max) return text
+  const ends = [...text.slice(0, max).matchAll(/[.!?](?=\s)/g)]
+  const last = ends[ends.length - 1]
+  return last ? text.slice(0, last.index + 1) : clipWords(text, Math.max(1, max - 3))
+}
+
+// The history lines, oldest first, that fit in `rows` rows: every item gets its share of the HISTORY_MAX lines.
+export function progressHistory(items: ProgressItem[], rows: number, columns: number): string[] {
+  const share = Math.ceil(HISTORY_MAX / Math.max(1, items.length))
+  // Wrapping at words wastes the end of a row, so the text is measured against a slightly narrower one.
+  const width = Math.max(10, columns - 6)
+  const lines = items
+    .flatMap(i => i.done.slice(-share).map(d => ({ at: d.at, lead: items.length > 1 ? `${DONE_MARK} ${i.itemLabel} ` : `${DONE_MARK} `, text: d.text })))
+    .sort((a, b) => a.at - b.at)
+    .slice(-HISTORY_MAX)
+    .map(l => `${l.lead}${clipSentences(l.text, width * HISTORY_ROWS - l.lead.length)}`)
+  let left = rows
+  const first = lines.findLastIndex(l => (left -= wrappedRows(l, width)) < 0)
+  return lines.slice(first + 1)
 }
 
 // Cuts at the last whole word that fits.
@@ -858,25 +937,40 @@ async function readText($: Dollar, path: string): Promise<string> {
   }
 }
 
-// The last `bytes` of a file; its first line may be cut, which the entry parser skips.
-async function readTail($: Dollar, path: string, bytes: number): Promise<string> {
+// Brings the steps of a transcript up to date. An unreadable file keeps what is known.
+async function readSteps($: Dollar, path: string): Promise<TrackedStep[]> {
+  const known = tracked.get(path) ?? { size: 0, steps: [] }
   try {
     const { size } = await $.fs.stat(path)
-    return await $.fs.read(path, { offset: Math.max(0, size - bytes), length: bytes })
+    if (size === known.size) return known.steps
+    // A shorter file was rewritten: it is read again from the start.
+    let { size: at, steps } = size < known.size ? { size: 0, steps: [] as TrackedStep[] } : known
+    at = Math.max(at, size - TRACK_BYTES)
+    while (at < size) {
+      const offset = Math.max(0, at - OVERLAP_BYTES)
+      steps = mergeSteps(steps, trackSteps(await $.fs.read(path, { offset, length: READ_BYTES })))
+      at = offset + READ_BYTES
+    }
+    tracked.set(path, { size, steps })
+    return steps
   } catch {
-    return ''
+    return known.steps
   }
 }
 
 // Refreshes the progress text of the running items. `mayAsk` allows the model call that joins several of them.
 async function refreshProgress($: Dollar, home: string, groups: SplitGroup[], mayAsk: boolean, now: number): Promise<void> {
   const items: ProgressItem[] = []
+  const paths = new Set<string>()
   for (const child of groups.flatMap(g => g.children).filter(c => c.isRunning && !c.isWaiting)) {
-    const text = progressText(await readTail($, childTranscriptPath(home, child), PROGRESS_TAIL_BYTES))
-    items.push({ id: child.id, itemLabel: child.itemLabel, title: child.label, text })
+    const path = childTranscriptPath(home, child)
+    paths.add(path)
+    items.push({ id: child.id, itemLabel: child.itemLabel, title: child.label, ...progressOf(await readSteps($, path)) })
   }
-  const key = JSON.stringify(items)
-  if (JSON.stringify((await read($, progressAtom)).items) !== key) {
+  for (const path of tracked.keys()) if (!paths.has(path)) tracked.delete(path)
+  // The joint text speaks only of what runs now, so a change in the history alone does not ask for it again.
+  const key = JSON.stringify(items.map(i => [i.id, i.text]))
+  if (JSON.stringify((await read($, progressAtom)).items) !== JSON.stringify(items)) {
     await update($, progressAtom, p => ({ ...p, items }))
   }
   if (!mayAsk || items.length < 2 || weave.isRunning || weave.key === key || now - weave.at < WEAVE_MS) return
@@ -1407,7 +1501,10 @@ export const register: Register = on => {
     const progress = { ...stored, items: stored.items.filter(i => running.has(i.id)) }
     // The text takes at most half of the pane, title included, so a short pane still shows the list.
     const textRows = Math.max(1, Math.floor((e.props.scroll?.bodyRows || 20) / 2) - 2)
-    const summary = clipWords(progressSummary(progress), textRows * (e.props.bodyColumns || 40))
+    const cols = e.props.bodyColumns || 40
+    const summary = clipWords(progressSummary(progress), textRows * cols - 2)
+    // What is being done now comes first in the room; the history takes the rows left, its oldest lines going first.
+    const history = progressHistory(progress.items, textRows - wrappedRows(summary, cols - 6), cols)
     // The list scrolls by itself, so the progress text stays in view at the bottom of the pane.
     return (
       <Box flexDirection="column">
@@ -1469,7 +1566,10 @@ export const register: Register = on => {
         {summary !== '' && (
           <Box key="progress" flexDirection="column" flexShrink={0} marginTop={1}>
             <Text bold>{`Progresso atual (${progress.items.map(i => i.itemLabel).join(', ')})`}</Text>
-            <Text>{summary}</Text>
+            {history.map((line, i) => (
+              <Text key={`done-${i}`} dimColor>{line}</Text>
+            ))}
+            <Text>{`${PENDING_MARK} ${summary}`}</Text>
           </Box>
         )}
       </Box>
