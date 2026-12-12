@@ -39,6 +39,8 @@ Sessões filhas iniciadas pelo plugin usam `CLAUDE_SPLIT_CHILD=1` e não se divi
 
 O painel lista os splits desta sessão. `/splits` abre o painel em qualquer largura; sem ele, o painel só se acopla automaticamente a partir de 144 colunas. Um clique, ou Tab e setas seguidos de Enter, abre a transcrição de um filho. O `/prompt-splitter:sessions` mostra os splits em árvore, agrupados pela sessão pai, com os filhos na ordem de execução e, quando esperam outros, a legenda "aguardando <títulos>".
 
+No rodapé do painel fica o **Progresso atual**: um texto com o que está sendo feito agora, parado no lugar enquanto a lista rola por cima. Com um item rodando, é a última mensagem do chat dele. Com vários, o Haiku junta as últimas mensagens num parágrafo só ("enquanto faço isso, também faço aquilo"), no máximo uma vez a cada 20 s e só quando alguma delas muda; enquanto ele não responde, ou se a chamada falhar, as mensagens aparecem ligadas por "Enquanto isso, em ...". Dentro de uma sessão filha o painel usa sempre essa versão simples, sem chamar o modelo. Sem nada rodando, o texto some.
+
 ## Escritório dos splits (`claude split` ou `claude --splits`)
 
 `claude split` e `claude --splits` abrem um escritório animado em tela cheia, com uma caixa de texto para mandar um prompt ao split selecionado ou a uma pasta. É um programa próprio (`scripts/claude_office.py`) e precisa só de um terminal com truecolor.

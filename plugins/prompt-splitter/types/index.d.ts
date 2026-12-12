@@ -82,6 +82,12 @@ export type TranscriptView = { id: string; available: boolean; lines: Transcript
 // Detail scroll of the viewed node: rows from the bottom (0 follows the tail); max is the largest useful value.
 export type DetailScroll = { id: string; rows: number; max: number }
 
+// What one running item is doing now: its last reply, or its current activity before the first reply.
+export type ProgressItem = { id: string; itemLabel: string; title: string; text: string }
+
+// woven: one text for several items at once, written by the model; ids tells which items it speaks of.
+export type ProgressView = { items: ProgressItem[]; woven?: { ids: string; text: string } }
+
 declare module 'claude-code' {
   interface PluginState {
     'prompt-splitter': {
@@ -91,6 +97,7 @@ declare module 'claude-code' {
       scope: Shaped<SplitScope>
       transcript: Shaped<TranscriptView>
       detailOffset: Shaped<DetailScroll>
+      progress: Shaped<ProgressView>
     }
   }
 }

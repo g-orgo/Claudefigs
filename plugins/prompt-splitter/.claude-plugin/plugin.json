@@ -1,6 +1,6 @@
 {
   "name": "prompt-splitter",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "Splits a multi-request prompt into separate background Claude sessions, one per request or context group, starting as many at once as RAM allows and queuing the rest.",
   "types": "./types/index.d.ts",
   "author": {
