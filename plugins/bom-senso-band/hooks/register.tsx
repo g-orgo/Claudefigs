@@ -4,17 +4,15 @@ import type { Register } from 'claude-code'
 import type { Pending } from '../types'
 
 const pending = atom({ plugin: 'bom-senso-band', key: 'pending' } as const, null)
-const asking = atom({ plugin: 'bom-senso-band', key: 'asking' } as const, null)
 const now = atom({ plugin: 'bom-senso-band', key: 'now' } as const, 0)
 
 const RULE_LIMIT = 90
-const ASK_WAIT_MS = 5000
+const ASK_WAIT_MS = 10_000
 const ASK_TICK_MS = 250
 const RECOMMENDED = /\((recommended|recomendad[oa])\)/i
-const WANTS_ALTERNATIVES = /alternativ|op[cç][oõ]es/i
 const AUTO_CONTEXT =
-  'bom-senso-band: the user did not object within 5 s, so the recommended option of each question was picked automatically. ' +
-  'Say so in one line to the user (pt-BR) and carry on; if they later ask for the alternatives, ask again.'
+  'bom-senso-band: the question was on screen and the user did not interact within 10 s, so the recommended option of each question was picked automatically. ' +
+  'Say so in one line to the user (pt-BR) and carry on; if they later want another option, follow it.'
 
 type Question = { question: string; multiSelect?: boolean; options: ReadonlyArray<{ label: string }> }
 
@@ -36,8 +34,6 @@ const clip = (text: string) => (text.length > RULE_LIMIT ? `${text.slice(0, RULE
 export const register: Register = on => {
   let home = ''
   let session = ''
-  // Ids of AskUserQuestion calls whose auto-answer the user turned down.
-  const objected = new Set<string>()
 
   const statePath = () => `${home}/.claude/state/bom-senso/pending.json`
   const storePath = () => `${home}/.claude/local-plugins/plugins/bom-senso/scripts/store.py`
@@ -69,63 +65,67 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Follows the recommended option after a short window in which the user can ask for the alternatives.
+  // Opens the question dialog at once and follows the recommended option only after 10 s without interaction.
   on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
     const given = e.answers && Object.keys(e.answers).length > 0
     const answers = given ? null : recommendedAnswers(e.questions as readonly Question[])
     if (answers === null) return next(e)
 
     const id = e.tool_use_id
-    let t = await $.clock.now()
-    const deadline = t + ASK_WAIT_MS
-    objected.delete(id)
-    await update($, now, () => t)
-    await update($, asking, () => ({ id, summary: Object.values(answers).join('; '), deadline }))
-    try {
-      while (!objected.has(id) && t < deadline) {
-        await $.clock.sleep(ASK_TICK_MS, { signal: next.signal })
-        t = await $.clock.now()
-        await update($, now, () => t)
-      }
-    } finally {
-      await update($, asking, current => (current?.id === id ? null : current))
+    let settled = false
+
+    // No key event reaches a mod under the dialog, but the kernel stamps the terminal's access time on
+    // every input read. It skips stamps less than 8 s apart, so the time is first moved back.
+    const lastInput = async (tty: string) => (await $.process.run(['stat', '-c', '%X', tty])).stdout.trim()
+    const armSensor = async () => {
+      const name = (await $.process.run(['sh', '-c', 'ps -o tty= -p $PPID'])).stdout.trim()
+      if (!/^(pts\/|tty)\d+$/.test(name)) return null
+      const tty = `/dev/${name}`
+      const { exitCode } = await $.process.run(['touch', '-a', '-d', '16 seconds ago', tty])
+      return exitCode === 0 ? { tty, baseline: await lastInput(tty) } : null
     }
 
-    if (objected.delete(id)) return next(e)
-    return { result: { questions: e.questions, answers }, context: [AUTO_CONTEXT] }
-  })
+    // Resolves true when the whole window passed untouched, false once the user interacts or answers.
+    const untouched = async () => {
+      const deadline = (await $.clock.now()) + ASK_WAIT_MS
+      // Lets the dialog open and the terminal's own replies be read before watching for input.
+      await $.clock.sleep(ASK_TICK_MS, { signal: next.signal })
+      const sensor = await armSensor().catch(() => null)
+      let shown = 0
+      while (!settled) {
+        if (sensor && (await lastInput(sensor.tty)) !== sensor.baseline) return false
+        const t = await $.clock.now()
+        if (t >= deadline) return !settled
+        const left = seconds(deadline, t)
+        if (left !== shown && !settled) {
+          shown = left
+          $.ui.notice(id, `seguindo o recomendado em ${left}s. Qualquer tecla cancela a contagem.`)
+        }
+        await $.clock.sleep(ASK_TICK_MS, { signal: next.signal })
+      }
+      return false
+    }
 
-  // Typing "alternativas" (or "opcoes") during the window opens the question instead of sending a prompt.
-  on('prompt.submit', async ($, e, next) => {
-    const open = await read($, asking)
-    if (open === null || e.command || !WANTS_ALTERNATIVES.test(e.text)) return next(e)
-    objected.add(open.id)
-    return { drop: 'Bom senso: mostrando as alternativas.' }
+    const dialog = next(e).finally(() => {
+      settled = true
+    })
+    const expired = untouched().catch(() => false)
+    const first = await Promise.race([dialog, expired])
+    if (first === true) {
+      // Returning with the dialog still pending closes it.
+      dialog.catch(() => undefined)
+      return { result: { questions: e.questions, answers }, context: [AUTO_CONTEXT] }
+    }
+    if (first === false && !settled) $.ui.notice(id, undefined)
+    return dialog
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const question = await read($, asking)
     const item = await read($, pending)
     const t = await read($, now)
     if (e.props.hasSurvey) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
-
-    if (question !== null && question.deadline > t) {
-      const showAlternatives = async () => {
-        objected.add(question.id)
-        await update($, asking, () => null)
-      }
-
-      return (
-        <Box>
-          <Text color="yellow">Bom senso: seguindo o recomendado em {seconds(question.deadline, t)}s </Text>
-          <Text dimColor>"{clip(question.summary)}" </Text>
-          <Button key="alternatives" label="Ver alternativas" onPress={showAlternatives} />
-          <Text dimColor> ou digite "alternativas"</Text>
-        </Box>
-      )
-    }
 
     if (item === null || item.deadline <= t) return next(e)
 

@@ -42,69 +42,91 @@ const QUESTION = {
   ],
 }
 
-// Stands for the engine's dialog: records that it opened and answers "Lento".
-const dialog = (on: any, opened: string[]) =>
+// Stands for the engine's dialog: records that it opened and answers "Lento" when told to.
+const dialog = (on: any) => {
+  const state = { opened: 0, answer: () => {} }
   on('tool.call', { tool: 'AskUserQuestion' }, (_: unknown, e: any) => {
-    opened.push(e.tool)
-    return { result: { questions: e.questions, answers: { [QUESTION.question]: 'Lento' } } }
+    state.opened++
+    return new Promise(resolve => {
+      state.answer = () => resolve({ result: { questions: e.questions, answers: { [QUESTION.question]: 'Lento' } } })
+    })
   })
+  return state
+}
 
-test('a question with a recommended option is answered by it after 5 s', async ($, on) => {
+// Stands for the terminal: `touched` changes the access time the mod reads.
+const terminal = (on: any, name = 'pts/9') => {
+  const state = { touched: false }
+  on('process.run', (_: unknown, e: any) => {
+    const stdout = e.argv[0] === 'sh' ? name : e.argv[0] === 'stat' ? (state.touched ? '200' : '100') : ''
+    return { value: { exitCode: 0, stdout: `${stdout}\n`, stderr: '' } }
+  })
+  return state
+}
+
+const ask = ($: any, question: unknown = QUESTION) => $.tool.call({ tool: 'AskUserQuestion', questions: [question] })
+
+const advance = async (clock: any, ms: number) => {
+  for (let t = 0; t < ms; t += 250) await clock.advance(250)
+}
+
+test('the dialog opens at once and the recommended option is followed after 10 s untouched', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000 })
-  const opened: string[] = []
-  dialog(on, opened)
+  const shown = dialog(on)
+  terminal(on)
+  let done = false
+  const call = ask($).then((r: any) => ((done = true), r))
 
-  const call = $.tool.call({ tool: 'AskUserQuestion', questions: [QUESTION] } as any)
-  await clock.advance(0)
-  const ui = await $.ui.mount({ ...BAND, props: { hasSurvey: false } as any })
-  expect(await ui.find({ type: 'Text', text: /seguindo o recomendado em 5s/ })).toBeDefined()
-  await ui.unmount()
-  await clock.advance(5_000)
+  await advance(clock, 9_500)
+  expect(shown.opened).toBe(1)
+  expect(done).toBe(false)
+  await advance(clock, 1_000)
 
   const ran: any = await call
   expect(ran.result.answers).toEqual({ [QUESTION.question]: 'Rapido (Recommended)' })
   expect(ran.context.length).toBe(1)
-  expect(opened.length).toBe(0)
 })
 
-test('pressing "Ver alternativas" opens the dialog instead', async ($, on) => {
+test('any interaction cancels the countdown and the dialog waits for the answer', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000 })
-  const opened: string[] = []
-  dialog(on, opened)
+  const shown = dialog(on)
+  const tty = terminal(on)
+  let done = false
+  const call = ask($).then((r: any) => ((done = true), r))
 
-  const call = $.tool.call({ tool: 'AskUserQuestion', questions: [QUESTION] } as any)
-  await clock.advance(1_000)
-  const ui = await $.ui.mount({ ...BAND, props: { hasSurvey: false } as any })
-  await ui.press({ key: 'alternatives' })
-  await ui.unmount()
-  await clock.advance(500)
+  await advance(clock, 9_000)
+  tty.touched = true
+  await advance(clock, 60_000)
+  expect(done).toBe(false)
+  shown.answer()
 
   const ran: any = await call
-  expect(opened.length).toBe(1)
   expect(ran.result.answers).toEqual({ [QUESTION.question]: 'Lento' })
 })
 
-test('a question without a recommended option opens the dialog at once', async ($, on) => {
-  mock.clock(on, { now: 1_000 })
-  const opened: string[] = []
-  dialog(on, opened)
-  const plain = { ...QUESTION, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }
+test('an answer within the window is kept', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000 })
+  const shown = dialog(on)
+  terminal(on)
+  const call = ask($)
+  await advance(clock, 2_000)
+  shown.answer()
+  await advance(clock, 500)
 
-  await $.tool.call({ tool: 'AskUserQuestion', questions: [plain] } as any)
-  expect(opened.length).toBe(1)
+  const ran: any = await call
+  expect(ran.result.answers).toEqual({ [QUESTION.question]: 'Lento' })
 })
 
-test('typing "alternativas" during the window opens the dialog and drops the prompt', async ($, on) => {
+test('a question without a recommended option waits with no countdown', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000 })
-  const opened: string[] = []
-  dialog(on, opened)
-
-  const call = $.tool.call({ tool: 'AskUserQuestion', questions: [QUESTION] } as any)
-  await clock.advance(1_000)
-  const sent: any = await $.prompt.submit({ text: 'prefiro ver as alternativas' })
-  expect(sent.drop).toBeDefined()
-  await clock.advance(500)
-
+  const shown = dialog(on)
+  terminal(on)
+  let done = false
+  const plain = { ...QUESTION, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }
+  const call = ask($, plain).then((r: any) => ((done = true), r))
+  await advance(clock, 30_000)
+  expect(shown.opened).toBe(1)
+  expect(done).toBe(false)
+  shown.answer()
   await call
-  expect(opened.length).toBe(1)
 })

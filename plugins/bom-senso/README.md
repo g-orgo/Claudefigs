@@ -10,7 +10,7 @@ Refina as etapas da pipeline dos agentes com verificacoes de bom senso e mantem 
   - Se o prompt cita "bom senso", a situacao e registrada direto, sem pergunta.
   - Se so parece correcao, o modelo registra o exemplo sem perguntar e mostra, no proprio terminal, uma banda acima do prompt com contagem de 20 s e os botoes "Nao registrar" e "Nao perguntar mais" (mod `bom-senso-band`). Sem resposta, o exemplo fica aceito; a sessao nao espera o timer. Fora da janela, use `/bom-senso:exemplos --remove <id>`. Se for um pedido novo, ele ignora em silencio.
   - Se o assunto bate com um exemplo do registro (3 palavras-chave ou mais), a regra entra no contexto.
-- **Perguntas do Claude (`AskUserQuestion`):** quando toda pergunta tem uma opcao marcada "(Recommended)", o mod `bom-senso-band` mostra acima do prompt "seguindo o recomendado em 5s" com o botao "Ver alternativas". Sem objecao, a opcao recomendada e escolhida sozinha e o modelo avisa em uma linha. Para ver as opcoes, clique no botao (ou ctrl+x tab) ou digite "alternativas" e Enter: o prompt e descartado e o dialogo normal abre. Pergunta sem opcao recomendada abre o dialogo direto.
+- **Perguntas do Claude (`AskUserQuestion`):** o dialogo abre sempre na hora. Quando toda pergunta tem uma opcao marcada "(Recommended)", o mod `bom-senso-band` conta 10 s junto dele: sem interacao, a opcao recomendada e escolhida sozinha e o modelo avisa em uma linha. Qualquer tecla cancela a contagem e a pergunta espera voce. Pergunta sem opcao recomendada espera sem contagem.
 
 Sessoes de split nao recebem a sugestao, porque nao ha ninguem para responder, e mensagens de plugins sao ignoradas.
 
