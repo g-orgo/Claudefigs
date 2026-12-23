@@ -34,12 +34,18 @@ def make(wid, state="done", session="abc", attachable=False, parent="p1"):
 class RoomSendTest(unittest.TestCase):
     def office(self, workers, code=0, output=""):
         sender = mock.Mock(return_value=(code, output))
+        isolate_stops(self)
         patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
         patch.start()
         self.addCleanup(patch.stop)
         agents = mock.patch("office.office.load_agents_once", return_value=[])  # no real agent registry
         agents.start()
         self.addCleanup(agents.stop)
+        # no real RAM reading, live registry or dispatch records: the batch must not depend on the machine
+        for name, value in (("load_live_agents", []), ("free_slots", 5), ("load_records", [])):
+            patch = mock.patch(f"office.office.{name}", return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
         office = Office(200, 60, sender=sender)
         office.mode = "room"
         office.door_key = "p1"
@@ -104,6 +110,7 @@ class RoomSendTest(unittest.TestCase):
 
 class NoticeTest(unittest.TestCase):
     def office(self, cols=200, rows=60, workers=()):
+        isolate_stops(self)
         patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
         patch.start()
         self.addCleanup(patch.stop)
@@ -232,6 +239,14 @@ class FakeSlots:
         return {} if self.known else None
 
 
+def isolate_stops(testcase) -> None:
+    """Keep the resume bookkeeping of the office out of the real stops file, so tests do not depend on past runs."""
+    for name in ("record_resume", "load_stops"):
+        patcher = mock.patch(f"office.office.stops.{name}", return_value={})
+        patcher.start()
+        testcase.addCleanup(patcher.stop)
+
+
 def patch_gate(testcase, free: int = 99, known: bool = True) -> FakeSlots:
     fake = FakeSlots(free, known)
     patches = {"free_slots": fake.free_slots, "note_launch": fake.note_launch, "load_live_agents": fake.load_live_agents,
@@ -246,6 +261,7 @@ def patch_gate(testcase, free: int = 99, known: bool = True) -> FakeSlots:
 class LimitResumeTest(unittest.TestCase):
     def office(self, workers=(), code=0, demo=False):
         sender = mock.Mock(return_value=(code, ""))
+        isolate_stops(self)
         patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
         patch.start()
         self.addCleanup(patch.stop)
@@ -333,6 +349,7 @@ class LimitResumeTest(unittest.TestCase):
 
 class SlotGateTest(unittest.TestCase):
     def office(self, count=5, free=2, known=True):
+        isolate_stops(self)
         patch = mock.patch("office.office.full_session_id", side_effect=lambda value: value)  # no real transcripts
         patch.start()
         self.addCleanup(patch.stop)

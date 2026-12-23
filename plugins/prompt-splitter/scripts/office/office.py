@@ -16,6 +16,8 @@ from .composer import (BACK_H, BACK_W, MIN_ROWS, PANEL_ROWS_SHORT, PLATE_ROWS, P
                        draw_composer, draw_popup, field_geometry, panel_rows)
 from .data import full_session_id, load_agents_once
 from slots import free_slots, launch_lock, load_live_agents, load_records, note_launch  # noqa: E402  (scripts dir is on sys.path via .data)
+import dispatch  # noqa: E402  (scripts dir is on sys.path via .data)
+import stops  # noqa: E402  (scripts dir is on sys.path via .data)
 from .hall import BACK, WAREHOUSE, Hall, doors_of
 from .hallart import BAY_W
 from .hallplan import WIDE_COLS, WIDE_ROWS
@@ -27,6 +29,39 @@ from .term import Frame
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISPATCH = os.path.join(SCRIPTS, "dispatch.py")
+
+
+def _group_of(worker_id: str) -> str:
+    """Group of the dispatch record with this id, or "" when it is not a dispatched item."""
+    for rec in load_records():
+        if rec.get("id") == worker_id:
+            return str(rec.get("group") or "")
+    return ""
+
+
+def _supervised(worker_id: str) -> bool:
+    """True when a live waiter supervises the item's group: its own state file or a batch of the group.
+    The name must match the group exactly, so a group that is a prefix of another does not match."""
+    group = _group_of(worker_id)
+    if not group:
+        return False
+    pattern = re.compile(re.escape("prompt-splitter-wait-" + group) + r"(?:\.\d+)?\.json")
+    try:
+        names = os.listdir(dispatch.STATE_DIR)
+    except OSError:
+        return False
+    for name in names:
+        if not pattern.fullmatch(name):
+            continue
+        path = os.path.join(dispatch.STATE_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(state, dict) and dispatch.waiter_alive(state, path):
+            return True
+    return False
 FLOOR_GAP = 2  # rows of floor kept between the box and the footer in the wide hall.
 EXTRA_FLOOR_MARGIN = 1  # rows of floor above and below the box where the floor is extended for it.
 ROOM_BUSY = ("working", "thinking")
@@ -566,8 +601,13 @@ class Office:
 
     def _resume_due(self, now: float) -> list[Worker]:
         due = []
+        stored = stops.load_stops()
         for worker in self.workers:
             if not self._limit_recent(worker, now) or (worker.id, worker.limit_at_ms) in self.resumed:
+                continue
+            if _supervised(worker.id):
+                continue  # the group's waiter resumes it
+            if worker.id in stored and not stops.resume_due(stored[worker.id], time.time()):
                 continue
             if worker.state in ROOM_BUSY or worker.state == "waiting" or not full_session_id(worker.session_id):
                 continue
@@ -604,6 +644,9 @@ class Office:
             if self._busy(target["worker_id"]):
                 outcome["skipped"] = True  # started or ended in the meantime: never stopped or resumed.
                 return outcome
+            if _supervised(target["worker_id"]):
+                outcome["skipped"] = True  # the group's waiter resumes it: no second resume.
+                return outcome
             with launch_lock():
                 agents = load_live_agents()
                 if agents is None or free_slots(agents, load_records()) < 1:
@@ -614,6 +657,7 @@ class Office:
                         subprocess.run(["claude", "stop", target["worker_id"]], capture_output=True, text=True, timeout=30)
                     except Exception:  # already exited or failed: the resume still runs.
                         pass
+                stops.record_resume(target["worker_id"], time.time())
                 code, output = self.sender(["claude", "--bg", "--resume", target["session_id"], prompt], target["cwd"] or None)
                 outcome["ok"] = code == 0
                 outcome["copied"] = bool(COPY_WORDING.search(output or ""))

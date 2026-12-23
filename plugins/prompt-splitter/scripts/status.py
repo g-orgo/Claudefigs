@@ -13,6 +13,11 @@ import os
 import re
 import subprocess
 import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from slots import apply_done_marks  # noqa: E402
+import stops  # noqa: E402
 
 STATE_FILE = os.path.expanduser("~/.claude/state/prompt-splitter.jsonl")
 NO_PARENT_HEADER = "Sem sessao de origem (versao antiga)"
@@ -82,7 +87,7 @@ def load_agents() -> dict:
     for item in items:
         if isinstance(item, dict) and item.get("id"):
             result[item["id"]] = item
-    return result
+    return apply_done_marks(result)
 
 
 _TRANSCRIPT_CACHE: dict[str, str] = {}
@@ -179,18 +184,79 @@ def awaits_answer(path: str) -> bool:
     return False
 
 
+# Labels of an unfinished child that stopped, same wording as the split pane (stopLabel).
+STALE_LABELS = {
+    "limit": "parou no limite de uso, nao terminou",
+    "error": "parou por erro, nao terminou",
+    "cut": "interrompida, nao terminou",
+    "thrashing": "contexto cheio, nao terminou",
+}
+STOP_LABELS = {
+    "error": "parou por erro, retoma sozinho",
+    "cut": "interrompida, retoma sozinho",
+    "thrashing": "contexto cheio, retoma sozinho",
+    "user_stopped": "parada por voce, nao terminou",
+    "displaced": "nao terminou, a sessao foi trocada",
+}
+
+
+def stop_label(rec: dict, agent: dict) -> tuple[str | None, str]:
+    """Return (label, kind) of the child's own stop; the label is None when the status shows no stop."""
+    now = time.time()
+    stored = stops.load_stops().get(str(rec.get("id"))) or {}
+    stop = stops.classify(rec, agent, now, stored)
+    if stored.get("gave_up") and stored.get("kind") == stop.kind:
+        return f"parou sem terminar: {stored.get('reason') or stop.kind}", stop.kind
+    if stop.kind in STALE_LABELS and _past_horizon(stop, stored, now):
+        return STALE_LABELS[stop.kind], stop.kind  # never auto-resumed: do not promise a resume
+    if stop.kind == "limit":
+        if stop.resume_at is not None:
+            return "parou no limite de uso, retoma as " + time.strftime("%H:%M", time.localtime(stop.resume_at)), stop.kind
+        return "parou no limite de uso, retoma sozinho", stop.kind
+    return STOP_LABELS.get(stop.kind), stop.kind
+
+
+def _past_horizon(stop: stops.Stop, stored: dict, now: float) -> bool:
+    """Whether a resumable stop is older than the auto-resume horizon (measured as stops.resume_due does)."""
+    if stop.kind == "limit" and stop.resume_at is not None:
+        base = float(stop.resume_at)
+    else:
+        last = stored.get("last_resume")
+        base = max(float(stop.at), float(last)) if last is not None else float(stop.at)
+    return now - base > stops.STALE_S
+
+
+def stop_text(rec: dict, agent: dict) -> str | None:
+    """Label of a stopped child, or None when it is not a stop that the status should show."""
+    return stop_label(rec, agent)[0]
+
+
 def item_state(rec: dict, agents: dict) -> tuple[str, bool]:
     """Return (status text, complete) for an item that has started."""
     agent = agents.get(rec.get("id"))
     if agent is None:
+        # the child is missing from `claude agents`: its own transcript still says how it ended
+        stopped = stop_text(rec, {})
+        if stopped is not None:
+            return stopped, False
         return "encerrada", True
     live = str(agent.get("state") or agent.get("status") or "unknown")
+    if agent.get("marked"):
+        return "concluida (marcada)", True
     if agent.get("status") == "busy" or live == "working":
+        label, kind = stop_label(rec, agent)
+        if kind == "finished":
+            return "concluida", True  # turn ended, only a leftover background shell keeps it busy
+        if label is not None:
+            return label, False
         return STATE_LABELS.get(live, live), False
     if live == "failed":
         return STATE_LABELS["failed"], False
     if awaits_answer(child_transcript(rec, agent)):
         return "aguarda sua resposta", False
+    stopped = stop_text(rec, agent)
+    if stopped is not None:
+        return stopped, False
     if live == "blocked":
         return "concluida, aguarda voce", True  # finished its turn and waits for the user
     return STATE_LABELS.get(live, live), True

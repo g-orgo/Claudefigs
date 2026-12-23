@@ -140,6 +140,21 @@ class UnnumberedNegativeTest(unittest.TestCase):
         self.assertEqual(run_hook("Please fix the flaky upload test in the CI pipeline"), "")
 
 
+class InjectedMessageTest(unittest.TestCase):
+    BODY = "1) fix the login\n2) update the docs"
+
+    def test_injected_envelopes_are_ignored(self):
+        for prefix in ("<agent-message from=\"x\">", "<cross-session-message>", "<task-notification>",
+                       "  \n<system-reminder id=\"a\">Another Claude session sent a message: x",
+                       "<system-reminder>\n[SYSTEM NOTIFICATION] done",
+                       "Another Claude session sent a message: hi",
+                       "[Request interrupted by user]\n\nAnother Claude session sent a message: hi"):
+            self.assertEqual(run_hook(prefix + "\n" + self.BODY), "", prefix)
+
+    def test_quoted_text_later_is_still_detected(self):
+        self.assertIn("2 numbered requests", run_hook("Look at this: <agent-message> \n" + self.BODY))
+
+
 class NumberedStillWorksTest(unittest.TestCase):
     def test_numbered_hint_wins(self):
         out = run_hook("1) fix the login\n2) update the docs")

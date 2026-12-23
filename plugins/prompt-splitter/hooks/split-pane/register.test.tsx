@@ -58,8 +58,8 @@ const ENDED: LiveAgent[] = [
   { id: 'c2', sessionId: 's2', status: 'idle', state: 'done' },
 ]
 const ONE_RUNNING: LiveAgent[] = [
-  { id: 'c1', sessionId: 's1', status: 'busy', state: 'working' },
-  { id: 'c2', sessionId: 's2', status: 'idle', state: 'done' },
+  { id: 'c1', sessionId: 'c1-s1', status: 'busy', state: 'working' },
+  { id: 'c2', sessionId: 'c2-s2', status: 'idle', state: 'done' },
 ]
 
 test('a group whose children have all ended is ready once, then delivered', () => {

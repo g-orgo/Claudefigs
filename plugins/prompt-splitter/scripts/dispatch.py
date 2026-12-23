@@ -38,6 +38,19 @@ from slots import (
     max_sessions,
     note_launch,
 )
+from stops import (
+    RESUMABLE,
+    RUN_WINDOW_S,
+    STALE_S,
+    classify,
+    load_stops,
+    own_transcript,
+    record_resume,
+    record_stop,
+    resume_due,
+    resume_prompt,
+    run_recent,
+)
 
 STATE_DIR = os.path.expanduser("~/.claude/state")
 STATE_FILE = os.path.join(STATE_DIR, "prompt-splitter.jsonl")
@@ -45,18 +58,45 @@ PERMISSION_MODES = ["acceptEdits", "auto", "bypassPermissions", "manual", "dontA
 # "backgrounded · <id> · <name>" (middle dot U+00B7)
 BG_RE = re.compile(r"backgrounded\s*·\s*(\S+)\s*·\s*(\S+)")
 POLL_INTERVAL_S = 15
+IDLE_POLL_S = 60  # nothing running, launchable or due soon
 PROC_DIR = "/proc"
 # Same grace as the mod's isRunning: a missing agent counts as ended after this many seconds.
 MISSING_GRACE_S = 90
 # A just-launched item may not report "working" yet, so it never counts as ended this early.
 MIN_RUN_S = 45
-WAIT_GIVE_UP_S = 12 * 60 * 60
 # The automatic revive (hooks, viewer) leaves queues untouched for longer than this alone.
 AUTO_REVIVE_MAX_AGE_S = 7 * 24 * 60 * 60
 # Completion icons shown before each item in the table (same marks as status.py).
 DONE_MARK = "✓"
 PENDING_MARK = "○"
 LEGEND = "✓ completo   ○ em andamento ou aguardando"
+SCOPE_LINE = "Mexa so no que este pedido exige; sem commit nem push."
+# Legacy paragraph added to old prompts: one paragraph, tolerant to wording changes after "one of".
+LEGACY_RE = re.compile(
+    r"^You were started by prompt-splitter as one of(?:(?!\n[ \t]*\n).)*?do not commit or push\.[ \t]*(?:\n[ \t]*\n|\n|\Z)",
+    re.M | re.S,
+)
+COPY_RE = re.compile(r"(?i)\b(copy|copia|started a copy)\b")
+STOP_TIMEOUT_S = 60
+STOP_WAIT_S = 20  # polls of `claude agents` after `claude stop`, one second apart
+RESUME_TIMEOUT_S = 300
+
+
+def child_prompt(text: str) -> str:
+    """Prompt sent to a split child: legacy boilerplate removed, the short scope line appended once."""
+    text = LEGACY_RE.sub("", text).rstrip()
+    if text.endswith(SCOPE_LINE):
+        return text
+    return f"{text}\n\n{SCOPE_LINE}"
+
+
+def child_env(parent: str | None) -> dict:
+    """Environment of a split child: marked as a child of the parent session, without the parent's session id."""
+    env = dict(os.environ, CLAUDE_SPLIT_CHILD="1")
+    if parent:
+        env["CLAUDE_SPLIT_PARENT"] = parent
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    return env
 
 
 def fail(message: str) -> None:
@@ -169,11 +209,8 @@ def start_group(
     cmd = ["claude", "--bg", "-n", name]
     if permission_mode:
         cmd += ["--permission-mode", permission_mode]
-    cmd.append(group["prompt"])
-    env = dict(os.environ, CLAUDE_SPLIT_CHILD="1")
-    if parent:
-        env["CLAUDE_SPLIT_PARENT"] = parent
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    cmd.append(child_prompt(group["prompt"]))
+    env = child_env(parent)
     proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
     out = (proc.stdout or "") + (proc.stderr or "")
     if "Workspace not trusted" in out:
@@ -341,13 +378,31 @@ def item_ended(agent: dict | None, started: float, now: float) -> bool:
     return now - started > MISSING_GRACE_S
 
 
-def dep_ended(state: dict, dep: int, agents: dict, now: float) -> bool:
+def dep_ended(state: dict, dep: int, agents: dict, now: float, latest: dict | None = None) -> bool:
+    """A dependency releases its dependents only when its child is classified `finished`.
+    `latest` maps index to the latest dispatch record of the group. Without a transcript
+    (`unknown`), or when classify fails, the old rule applies so old runs do not hang."""
     entry = state["launched"].get(str(dep))
     if entry is None:
         return False  # still waiting itself
     if entry.get("id") is None:
         return True  # launch failed: release the dependents instead of hanging
-    return item_ended(agents.get(entry["id"]), entry["started"], now)
+    agent = agents.get(entry["id"])
+    if now - entry["started"] < MIN_RUN_S:
+        return False  # just launched: keep the grace period
+    rec = (latest or {}).get(dep)
+    if rec is None or rec.get("id") != entry["id"]:
+        rec = {"id": entry["id"]}  # no record for this child: classify reports unknown
+    try:
+        kind = classify(rec, agent, now, load_stops().get(entry["id"])).kind
+    except Exception as exc:  # one bad child must not block the waiter; an error is never "finished"
+        print(f"Could not classify child {entry['id']}: {exc}", file=sys.stderr)
+        return False
+    if kind == "finished":
+        return True
+    if kind == "unknown":
+        return item_ended(agent, entry["started"], now)
+    return False  # limit, error, cut, thrashing, asking, running, user_stopped, displaced
 
 
 def launch_waiting(state: dict, item: dict) -> None:
@@ -385,7 +440,8 @@ def try_launch(state: dict, item: dict, agents: dict, agents_at: float) -> bool:
         records = load_records(STATE_FILE)
         if already_started(state, item, records):
             return True
-        if not all(dep_ended(state, dep, agents, now) for dep in item["after"]):
+        latest = last_per_index([r for r in records if r.get("group") == state["common"]["group"]])
+        if not all(dep_ended(state, dep, agents, now, latest) for dep in item["after"]):
             return False
         if free_slots(agents, records, now=agents_at, limit=state.get("max")) < 1:
             return False
@@ -393,30 +449,186 @@ def try_launch(state: dict, item: dict, agents: dict, agents_at: float) -> bool:
         return True
 
 
+def run_start(state: dict) -> float:
+    """Start of the run: the oldest launch recorded in the state, or now when there is none."""
+    starts = [float(entry["started"]) for entry in state.get("launched", {}).values() if entry.get("started")]
+    return min(starts) if starts else time.time()
+
+
+def child_settled(rec: dict, stop, entry: dict | None) -> bool:
+    """A child needs no more supervision: finished, user stopped, displaced, gave up, or unknown with no transcript."""
+    if stop.kind == "running":
+        return False  # a running child is never settled, even when given up by hand
+    if stop.kind in ("finished", "user_stopped", "displaced"):
+        return True
+    if stop.kind == "unknown" and own_transcript(rec) is None:
+        return True
+    return bool(entry and entry.get("gave_up"))
+
+
+def supervise(state: dict, agents: dict, records: list[dict], now: float) -> tuple[bool, bool]:
+    """Classify every launched child of the group, store its stop, and return (settled, soon).
+    `soon` means something may change within a minute, so the waiter should tick faster.
+    One child raising never stops the others."""
+    settled, soon = True, False
+    latest = last_per_index([r for r in records if r.get("group") == state["common"]["group"]])
+    for rec in latest.values():
+        child = rec.get("id")
+        if rec.get("state") == "waiting" or not child:
+            continue
+        started = iso_epoch(rec["started"]) if rec.get("started") else 0.0
+        if now - started < MIN_RUN_S:
+            settled = False  # just launched: grace period
+            soon = True
+            continue
+        try:
+            stop = classify(rec, agents.get(child), now, load_stops().get(child))
+            entry = record_stop(child, stop, now)
+        except Exception as exc:
+            print(f"Could not supervise child {child}: {exc}", file=sys.stderr)
+            settled = False
+            continue
+        if not child_settled(rec, stop, entry):
+            settled = False
+        if stop.kind == "running":
+            soon = True
+        if stop.kind in ("cut", "error", "thrashing") and can_resume(entry, now):
+            soon = True  # an abandoned run (gave up or stale) is not worth a fast tick
+        if stop.kind == "limit" and stop.resume_at is not None and stop.resume_at - now <= 120:
+            soon = True
+        if stop.kind in RESUMABLE and entry and not entry.get("gave_up") and resume_due(entry, now):
+            try:
+                resume_child(state, rec, now)
+            except Exception as exc:  # one child must not affect the others
+                print(f"Could not resume child {child}: {exc}", file=sys.stderr)
+    return settled, soon
+
+
+def can_resume(entry: dict | None, now: float) -> bool:
+    """A stored stop can still be resumed: not given up and not older than the stale window."""
+    if not entry or entry.get("gave_up"):
+        return False
+    since = float(entry.get("since") or now)
+    return now - since <= STALE_S
+
+
+def stop_agent(child: str, agent: dict) -> bool:
+    """Stop an idle live job with `claude stop` and wait until it has no pid. False when it stays."""
+    if not agent.get("pid"):
+        return True
+    try:
+        subprocess.run(["claude", "stop", child], capture_output=True, text=True, timeout=STOP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not stop child {child}: {exc}", file=sys.stderr)
+        return False
+    for poll in range(STOP_WAIT_S + 1):
+        live = (load_live_agents() or {}).get(child) or {}
+        if not live.get("pid"):
+            return True
+        if poll < STOP_WAIT_S:
+            time.sleep(1)
+    return False
+
+
+def stop_copy(child: str, new_id: str) -> None:
+    """Stop the copy that a resume started beside the original, by the id it returned."""
+    try:
+        subprocess.run(["claude", "stop", new_id], capture_output=True, text=True, timeout=STOP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Could not stop the copy {new_id} of {child}: {exc}", file=sys.stderr)
+        return
+    print(f"Stopped the copy {new_id} started beside {child}.", file=sys.stderr)
+
+
+def resume_child(state: dict, rec: dict, now: float) -> None:
+    """Resume one stopped child of the group. The claim (checks, record_resume, note_launch) runs under
+    the launch lock, so several supervisors of one group resume it exactly once. Records are never changed."""
+    child = str(rec.get("id"))
+    kind = ""
+    with launch_lock():
+        agents = load_live_agents()
+        if agents is None:
+            print(f"Resume of {child} skipped: agents unreadable.", file=sys.stderr)
+            return
+        agent = agents.get(child)
+        # ids that existed before our launch: a returned id outside this set is a copy we started
+        known = set(agents) | {str(r.get("id")) for r in load_records(STATE_FILE)}
+        entry = load_stops().get(child)
+        stop = classify(rec, agent, now, entry)
+        kind = str(stop.kind)
+        if kind not in RESUMABLE or not entry or entry.get("kind") != kind:
+            return
+        if not resume_due(entry, now) or is_busy(agent):
+            return
+        own = own_transcript(rec)
+        if own is None:
+            return
+        session = str((agent or {}).get("sessionId") or "")
+        if session and session != own.stem:
+            return  # the job hosts another session
+        if free_slots(agents, load_records(STATE_FILE), now=now, limit=state.get("max")) < 1:
+            return
+        attempt = int(record_resume(child, now)["attempts"])
+        note_launch(child)
+    if not stop_agent(child, agent or {}):
+        print(f"Resume of {child} ({kind}, attempt {attempt}) failed: the job did not stop.", file=sys.stderr)
+        return
+    cmd = ["claude", "--bg", "--resume", own.stem]
+    if state.get("permission_mode"):
+        cmd += ["--permission-mode", state["permission_mode"]]
+    cmd.append(resume_prompt(kind))
+    try:
+        proc = subprocess.run(
+            cmd, cwd=rec["cwd"], env=child_env(rec.get("parent")), capture_output=True, text=True,
+            timeout=RESUME_TIMEOUT_S,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Resume of {child} ({kind}, attempt {attempt}) failed: {exc}", file=sys.stderr)
+        return
+    match = BG_RE.search(out)
+    new_id = match.group(1) if match else None
+    ok = new_id == child and not COPY_RE.search(out)
+    if new_id and new_id != child and new_id not in known:
+        stop_copy(child, new_id)
+    print(
+        f"Resume of {child} ({kind}, attempt {attempt}): {'ok' if ok else 'failed'}"
+        f"{'' if ok else f' (returned {new_id or 'no id'})'}",
+        file=sys.stderr,
+    )
+
+
 def wait_main(path: str) -> int:
-    """Poll the live agents and launch waiting items in pending order, one per free slot."""
+    """Launch waiting items in pending order, one per free slot, then supervise every launched child
+    until each one is finished, asking, user stopped, displaced or given up (rule 2)."""
     with open(path, encoding="utf-8") as fh:
         state = json.load(fh)
     state["v"] = 2
     state["pid"] = os.getpid()
+    state["deadline"] = run_start(state) + RUN_WINDOW_S  # also extends old 12 h deadlines
     write_state(path, state)
     print(f"Waiter started with {len(state['pending'])} waiting group(s).", file=sys.stderr)
-    while state["pending"]:
+    while True:
         if time.time() > state["deadline"]:
-            print(f"Gave up after 12 h; {len(state['pending'])} group(s) never started.", file=sys.stderr)
+            print(f"Stopped after the 7 day window; {len(state['pending'])} group(s) never started.", file=sys.stderr)
             return 1
         refresh_existing(state)
         agents_at = time.time()  # taken before the read: the snapshot may take a while
         agents = load_live_agents()
+        soon = bool(state["pending"])
+        settled = False
         if agents is not None:
             for item in list(state["pending"]):
                 if try_launch(state, item, agents, agents_at):
                     state["pending"].remove(item)
-                    state["deadline"] = time.time() + WAIT_GIVE_UP_S
+                    state["deadline"] = max(state["deadline"], time.time() + RUN_WINDOW_S)
                     write_state(path, state)
-        if state["pending"]:
-            time.sleep(POLL_INTERVAL_S)
-    return 0
+            settled, children_soon = supervise(state, agents, load_records(STATE_FILE), time.time())
+            soon = soon or children_soon
+            write_state(path, state)
+            if settled and not state["pending"]:
+                return 0
+        time.sleep(POLL_INTERVAL_S if soon else IDLE_POLL_S)
 
 
 def pid_alive(pid, state_path: str) -> bool:
@@ -470,28 +682,62 @@ def revive_main(auto: bool = False) -> int:
                     state = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if not isinstance(state, dict) or not state.get("pending"):
+            if not isinstance(state, dict) or not isinstance(state.get("common"), dict):
                 continue
-            if not isinstance(state.get("common"), dict) or not state["common"].get("group"):
+            if not state["common"].get("group"):
                 continue
             if auto and time.time() - os.path.getmtime(path) > AUTO_REVIVE_MAX_AGE_S:
                 continue
             if waiter_alive(state, path):
                 continue
             reconcile(state, records)
-            if not state["pending"]:
+            if not state["pending"] and not has_resumable(state["common"]["group"], records):
                 continue
             state["v"] = 2
             group_id = os.path.basename(path)[len("prompt-splitter-wait-"):-len(".json")]
-            state["deadline"] = time.time() + WAIT_GIVE_UP_S  # a long downtime must not expire the queue at once
+            state["deadline"] = run_start(state) + RUN_WINDOW_S  # the wait_main window; a long downtime does not expire it
             write_state(path, state)
             start_waiter_process(path, group_id)
             revived.append(f"{group_id} ({len(state['pending'])} item(s))")
     if revived:
         print("Waiter reiniciado para: " + ", ".join(revived) + ".")
-    else:
+    elif not auto:
         print("Nenhuma fila pendente para reiniciar.")
     return 0
+
+
+def stale_at(value, now: float) -> bool:
+    """Whether a stop time (epoch s, or None when unknown) is older than the auto-resume horizon."""
+    return value is not None and now - float(value) > STALE_S
+
+
+def has_resumable(group: str, records: list[dict]) -> bool:
+    """True when a child of the group needs a supervisor: asking, running, or resumable (not given up,
+    not stale). Children without a decisive stored entry are classified from their transcripts. Only runs
+    started inside the 7 day window are looked at, and the window is checked before any transcript is read."""
+    now = time.time()
+    members = [r for r in records if r.get("group") == group]
+    if not any(run_recent(iso_epoch(r.get("started")), now) for r in members):
+        return False
+    stored = load_stops()
+    agents = None
+    for rec in last_per_index(members).values():
+        entry = stored.get(str(rec.get("id")))
+        if entry and entry.get("gave_up"):
+            continue
+        kind = (entry or {}).get("kind")
+        if kind == "asking":
+            return True
+        if kind in RESUMABLE and not stale_at((entry or {}).get("resume_at"), now):
+            return True
+        if agents is None:
+            agents = load_live_agents() or {}
+        stop = classify(rec, agents.get(str(rec.get("id"))), now, entry)
+        if stop.kind == "running":
+            return True
+        if stop.kind in RESUMABLE and not stale_at(stop.resume_at or stop.at, now):
+            return True
+    return False
 
 
 def spawn_waiter(state: dict, group_id: str) -> str:
@@ -657,28 +903,29 @@ def main() -> int:
                 open_konsole(session_id)
             rows.append((item, name, session_id))
 
-    if pending:
-        state = {
-            "v": 2,
-            "pid": None,
-            "max": limit,
-            "common": common,
-            "permission_mode": args.permission_mode,
-            "view": args.view,
-            "deadline": time.time() + WAIT_GIVE_UP_S,
-            "launched": launched,
-            "pending": pending,
-            "existing": existing,
-        }
-        with launch_lock():
-            spawn_waiter(state, run_key)
-        if queued:
-            print(
-                f"{launched_now} iniciados, {queued} na fila (limite de {limit} sessoes ao mesmo tempo, "
-                "ou menos se faltar memoria); os da fila comecam sozinhos."
-            )
-        if len(pending) > queued:
-            print(f"{len(pending) - queued} grupo(s) aguardam os anteriores; o waiter os inicia quando estiverem prontos.")
+    # Every run gets a supervisor, even when nothing is pending: it keeps watching the launched
+    # children and resumes the ones that stop (rules 2 and 3).
+    state = {
+        "v": 2,
+        "pid": None,
+        "max": limit,
+        "common": common,
+        "permission_mode": args.permission_mode,
+        "view": args.view,
+        "deadline": time.time() + RUN_WINDOW_S,
+        "launched": launched,
+        "pending": pending,
+        "existing": existing,
+    }
+    with launch_lock():
+        spawn_waiter(state, run_key)
+    if queued:
+        print(
+            f"{launched_now} iniciados, {queued} na fila (limite de {limit} sessoes ao mesmo tempo, "
+            "ou menos se faltar memoria); os da fila comecam sozinhos."
+        )
+    if len(pending) > queued:
+        print(f"{len(pending) - queued} grupo(s) aguardam os anteriores; o waiter os inicia quando estiverem prontos.")
 
     if target:
         first, last = items[0]["label"], items[-1]["label"]

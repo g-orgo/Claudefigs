@@ -5,6 +5,7 @@ Subprocess calls are mocked and the state directory is a temp dir: no real sessi
 """
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -19,7 +20,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dispatch  # noqa: E402
 import slots  # noqa: E402
+import stops  # noqa: E402
 import status  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 
 def plan_file(directory: str, groups: list[dict]) -> str:
@@ -58,6 +61,9 @@ class DispatchBase(unittest.TestCase):
             mock.patch.object(slots, "STATE_FILE", self.state_file),
             mock.patch.object(slots, "LAUNCHES_FILE", os.path.join(self.state_dir, "launches.json")),
             mock.patch.object(slots, "LOCK_FILE", os.path.join(self.state_dir, "launch.lock")),
+            mock.patch.object(stops, "STATE_DIR", self.state_dir),
+            mock.patch.object(stops, "PROJECTS_DIR", os.path.join(self.tmp, "projects")),
+            mock.patch.object(stops, "JOBS_DIR", os.path.join(self.tmp, "jobs")),
             mock.patch.object(slots, "CONFIG_PATH", os.path.join(self.tmp, "missing.json")),
             mock.patch.object(slots, "MEMINFO_PATH", meminfo),
             mock.patch.object(slots, "PRESSURE_PATH", pressure),
@@ -240,6 +246,7 @@ class DispatchTest(DispatchBase):
         agents = {"dep-1": {"id": "dep-1", "status": "idle"}}
         with mock.patch.object(dispatch, "load_live_agents", return_value=agents), \
                 mock.patch.object(dispatch.time, "sleep"), \
+                mock.patch.object(dispatch, "MIN_RUN_S", 0), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.wait_main(state_path), 0)
         self.assertEqual(self.start.call_count, 1)
@@ -271,6 +278,7 @@ class DispatchTest(DispatchBase):
         agents = {"old-1": {"id": "old-1", "status": "idle"}}
         with mock.patch.object(dispatch, "load_live_agents", return_value=agents), \
                 mock.patch.object(dispatch.time, "sleep"), \
+                mock.patch.object(dispatch, "MIN_RUN_S", 0), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.wait_main(state_path), 0)
         launched = read_records(self.state_file)[-1]
@@ -527,6 +535,7 @@ class SlotLimitTest(DispatchBase):
 
         with mock.patch.object(dispatch, "free_slots", side_effect=free), \
                 mock.patch.object(dispatch.time, "sleep", side_effect=tick), \
+                mock.patch.object(dispatch, "MIN_RUN_S", 0), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.wait_main(state_path), 0)
         self.assertEqual(self.start.call_count, 20)
@@ -596,6 +605,8 @@ class ReviveTest(DispatchBase):
         dispatch.record({"group": "g", "id": "a", "index": 1, "started": "2026-01-01T00:00:00+00:00"})
         path = self.write_waiter_state("g", deadline=time.time() + 60)
         with mock.patch.object(dispatch, "load_live_agents", return_value={}), \
+                mock.patch.object(dispatch.time, "sleep"), \
+                mock.patch.object(dispatch, "MIN_RUN_S", 0), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.wait_main(path), 0)
         self.assertEqual(self.start.call_count, 0)
@@ -607,7 +618,7 @@ class ReviveTest(DispatchBase):
             dispatch.revive_main()
         with open(path, encoding="utf-8") as fh:
             deadline = json.load(fh)["deadline"]
-        self.assertGreater(deadline, time.time() + dispatch.WAIT_GIVE_UP_S - 60)
+        self.assertGreater(deadline, time.time() + dispatch.RUN_WINDOW_S - 60)
 
     def test_pid_must_run_the_same_waiter_on_proc(self):
         proc = os.path.join(self.tmp, "proc")
@@ -646,6 +657,328 @@ class ReviveTest(DispatchBase):
         with open(path, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["pid"], 4242)
 
+
+class DepEndedTest(unittest.TestCase):
+    """A dependency releases its dependents only when classify says finished (rule 1)."""
+
+    NOW = 10_000.0
+
+    def setUp(self):
+        self.state = {"launched": {"1": {"id": "c1", "started": self.NOW - 500}}}
+        self.latest = {1: {"id": "c1", "cwd": "/x"}}
+        self.agents = {"c1": {"id": "c1", "status": "idle"}}
+
+    def kind(self, kind):
+        return mock.patch.object(dispatch, "classify", return_value=mock.Mock(kind=kind))
+
+    def test_finished_releases(self):
+        with self.kind("finished"):
+            self.assertTrue(dispatch.dep_ended(self.state, 1, self.agents, self.NOW, self.latest))
+
+    def test_unfinished_kinds_do_not_release(self):
+        for kind in ("limit", "error", "cut", "thrashing", "asking", "running", "user_stopped", "displaced"):
+            with self.subTest(kind=kind), self.kind(kind):
+                self.assertFalse(dispatch.dep_ended(self.state, 1, self.agents, self.NOW, self.latest))
+
+    def test_unknown_keeps_old_rule(self):
+        with self.kind("unknown"):
+            self.assertTrue(dispatch.dep_ended(self.state, 1, self.agents, self.NOW, self.latest))
+            busy = {"c1": {"id": "c1", "status": "busy"}}
+            self.assertFalse(dispatch.dep_ended(self.state, 1, busy, self.NOW, self.latest))
+
+    def test_grace_period_for_just_launched_child(self):
+        self.state["launched"]["1"]["started"] = self.NOW - 10
+        with self.kind("finished"):
+            self.assertFalse(dispatch.dep_ended(self.state, 1, self.agents, self.NOW, self.latest))
+
+    def test_classify_error_does_not_release(self):
+        with mock.patch.object(dispatch, "classify", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(dispatch.dep_ended(self.state, 1, self.agents, self.NOW, self.latest))
+
+    def test_missing_record_uses_unknown_path(self):
+        with self.kind("finished") as patched:
+            dispatch.dep_ended(self.state, 1, self.agents, self.NOW, {})
+            rec = patched.call_args[0][0]
+            self.assertEqual(rec, {"id": "c1"})
+
+
+class ResumeBase(unittest.TestCase):
+    """Resume tests: temp state, mocked `claude` calls, mocked clock (explicit `now`) and sleep."""
+
+    NOW = 1_800_000_000.0  # a real epoch: iso_epoch of the fixture records must be far in the past
+
+    def patch(self, obj, name, *args, **kwargs):
+        patcher = mock.patch.object(obj, name, *args, **kwargs)
+        mocked = patcher.start()
+        self.addCleanup(patcher.stop)
+        return mocked
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.state_dir = os.path.join(self.tmp, "state")
+        self.patch(stops, "STATE_DIR", self.state_dir)
+        self.patch(stops, "PROJECTS_DIR", os.path.join(self.tmp, "projects"))
+        self.patch(stops, "JOBS_DIR", os.path.join(self.tmp, "jobs"))
+        self.patch(stops, "_stops_path", return_value=os.path.join(self.tmp, "stops.json"))
+        self.patch(slots, "LOCK_FILE", os.path.join(self.tmp, "launch.lock"))
+        self.patch(slots, "LAUNCHES_FILE", os.path.join(self.tmp, "launches.json"))
+        self.patch(dispatch, "free_slots", return_value=1)
+        self.patch(dispatch, "load_records", return_value=[])
+        self.live = self.patch(dispatch, "load_live_agents", return_value={})
+        self.classify = self.patch(dispatch, "classify")
+        self.patch(dispatch, "own_transcript", side_effect=lambda rec: Path(self.tmp) / f"sess-{rec['id']}.jsonl")
+        self.run = self.patch(
+            dispatch.subprocess, "run",
+            side_effect=lambda *a, **k: mock.Mock(stdout="backgrounded · c1 · sess-c1", stderr=""),
+        )
+        self.sleep = self.patch(dispatch.time, "sleep")
+        self.state = {"common": {"group": "G"}, "permission_mode": None, "max": None, "pending": [], "launched": {}}
+        self.rec = {"id": "c1", "cwd": "/work", "parent": "p1", "group": "G", "index": 1}
+
+    def classify_as(self, kind, at=None, resume_at=None):
+        self.classify.return_value = stops.Stop(kind, self.NOW if at is None else at, resume_at)
+
+    def store(self, kind, at, resume_at=None, child="c1"):
+        return stops.record_stop(child, stops.Stop(kind, at, resume_at), at)
+
+    def resume_calls(self):
+        return [c for c in self.run.call_args_list if c.args and c.args[0][:2] == ["claude", "--bg"]]
+
+
+class ResumeTest(ResumeBase):
+    def test_limit_known_reset_waits_one_minute(self):
+        reset = self.NOW + 1000
+        self.store("limit", self.NOW, reset)
+        self.classify_as("limit", self.NOW, reset)
+        dispatch.resume_child(self.state, self.rec, reset + 59)
+        self.assertEqual(self.resume_calls(), [])
+        dispatch.resume_child(self.state, self.rec, reset + 60)
+        self.assertEqual(len(self.resume_calls()), 1)
+
+    def test_unknown_reset_waits_fifteen_minutes(self):
+        self.store("limit", self.NOW, None)
+        self.classify_as("limit", self.NOW)
+        dispatch.resume_child(self.state, self.rec, self.NOW + 899)
+        self.assertEqual(self.resume_calls(), [])
+        dispatch.resume_child(self.state, self.rec, self.NOW + 900)
+        self.assertEqual(len(self.resume_calls()), 1)
+
+    def test_exact_argv_cwd_env_and_permission_mode(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        self.state["permission_mode"] = "auto"
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "parent-sess"}):
+            dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        call = self.resume_calls()[0]
+        self.assertEqual(
+            call.args[0],
+            ["claude", "--bg", "--resume", "sess-c1", "--permission-mode", "auto", dispatch.resume_prompt("limit")],
+        )
+        self.assertEqual(call.kwargs["cwd"], "/work")
+        self.assertEqual(call.kwargs["env"]["CLAUDE_SPLIT_CHILD"], "1")
+        self.assertEqual(call.kwargs["env"]["CLAUDE_SPLIT_PARENT"], "p1")
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", call.kwargs["env"])
+        self.assertEqual(call.kwargs["timeout"], 300)
+
+    def test_busy_at_recheck_runs_nothing(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        self.live.return_value = {"c1": {"id": "c1", "status": "busy"}}
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual(self.run.call_args_list, [])
+
+    def test_full_slots_runs_nothing_and_counts_no_attempt(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        with mock.patch.object(dispatch, "free_slots", return_value=0):
+            dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual(self.run.call_args_list, [])
+        self.assertEqual(stops.load_stops()["c1"]["attempts"], 0)
+
+    def test_idle_live_job_is_stopped_before_resume(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        self.live.side_effect = [{"c1": {"id": "c1", "pid": 5}}, {"c1": {"id": "c1", "pid": 5}}, {}]
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual(self.run.call_args_list[0].args[0], ["claude", "stop", "c1"])
+        self.assertEqual(self.run.call_args_list[1].args[0][:2], ["claude", "--bg"])
+
+    def test_pid_that_stays_means_no_resume(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        self.live.return_value = {"c1": {"id": "c1", "pid": 5}}
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual([c.args[0] for c in self.run.call_args_list], [["claude", "stop", "c1"]])
+        self.assertEqual(self.sleep.call_count, dispatch.STOP_WAIT_S)
+
+    def test_settled_kinds_and_marked_or_hosting_jobs_are_never_touched(self):
+        cases = [
+            ("displaced", {}), ("asking", {}), ("user_stopped", {}), ("finished", {}),
+            ("running", {}), ("unknown", {}), ("limit", {"sessionId": "other-session"}),
+        ]
+        for kind, agent_extra in cases:
+            with self.subTest(kind=kind, agent=agent_extra):
+                self.run.reset_mock()
+                self.store(kind, self.NOW, self.NOW)
+                self.classify_as(kind, self.NOW, self.NOW)
+                self.live.return_value = {"c1": {"id": "c1", **agent_extra}}
+                dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+                self.assertEqual(self.run.call_args_list, [])
+        self.run.reset_mock()
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("finished", self.NOW)  # a marked job classifies as finished
+        self.live.return_value = {"c1": {"id": "c1", "marked": True}}
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual(self.run.call_args_list, [])
+
+    def test_two_supervisors_resume_once(self):
+        self.store("limit", self.NOW, self.NOW)
+        self.classify_as("limit", self.NOW, self.NOW)
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        dispatch.resume_child(self.state, self.rec, self.NOW + 120)
+        self.assertEqual(len(self.resume_calls()), 1)
+
+    def test_error_gives_up_after_four_attempts(self):
+        t = self.NOW
+        for _ in range(4):
+            self.store("error", t)
+            self.classify_as("error", t)
+            dispatch.resume_child(self.state, self.rec, t + 4000)
+            t += 5000
+        self.assertEqual(len(self.resume_calls()), 4)
+        self.assertTrue(self.store("error", t)["gave_up"])
+        self.classify_as("error", t)
+        self.assertTrue(dispatch.child_settled(self.rec, self.classify.return_value, stops.load_stops()["c1"]))
+
+    def test_bad_child_does_not_affect_another(self):
+        def classify(rec, agent, now, entry=None):
+            if rec["id"] == "c1":
+                raise RuntimeError("boom")
+            return stops.Stop("limit", self.NOW, self.NOW)
+
+        self.classify.side_effect = classify
+        self.store("limit", self.NOW, self.NOW, child="c2")
+        recs = [
+            {"id": "c1", "group": "G", "index": 1, "cwd": "/work", "parent": "p1",
+             "started": "2000-01-01T00:00:00+00:00"},
+            {"id": "c2", "group": "G", "index": 2, "cwd": "/work", "parent": "p1",
+             "started": "2000-01-01T00:00:00+00:00"},
+        ]
+        dispatch.supervise(self.state, {}, recs, self.NOW + 120)
+        self.assertEqual(len(self.resume_calls()), 1)
+        self.assertEqual(self.resume_calls()[0].args[0][3], "sess-c2")
+
+    def test_abandoned_run_does_not_tick_fast(self):
+        self.store("error", self.NOW, None)
+        self.classify_as("error", self.NOW)
+        recs = [{"id": "c1", "group": "G", "index": 1, "cwd": "/work", "parent": "p1",
+                 "started": "2000-01-01T00:00:00+00:00"}]
+        with mock.patch.object(dispatch, "resume_child") as resume:
+            settled, soon = dispatch.supervise(self.state, {}, recs, self.NOW + 2 * stops.STALE_S)
+        resume.assert_not_called()
+        self.assertFalse(soon)
+
+
+class WaitMainTest(ResumeBase):
+    def write_state(self, launched, deadline):
+        path = os.path.join(self.tmp, "wait.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"common": {"group": "G", "cwd": "/work", "parent": "p1"}, "pending": [],
+                       "launched": launched, "deadline": deadline, "view": "none"}, fh)
+        return path
+
+    def test_finished_run_exits_and_old_deadline_gets_seven_days(self):
+        started = time.time() - 3600
+        path = self.write_state({"1": {"id": "c1", "started": started}}, started + 12 * 3600)
+        self.classify_as("finished")
+        self.assertEqual(dispatch.wait_main(path), 0)
+        with open(path, encoding="utf-8") as fh:
+            deadline = json.load(fh)["deadline"]
+        self.assertAlmostEqual(deadline, started + stops.RUN_WINDOW_S, delta=1)
+
+    def test_idle_sleep_is_sixty_seconds(self):
+        started = time.time() - 3600
+        path = self.write_state({"1": {"id": "c1", "started": started}}, started + stops.RUN_WINDOW_S)
+        self.classify_as("limit", self.NOW, self.NOW + 3600)  # waits far away: not settled, not soon
+        started_iso = datetime.datetime.fromtimestamp(started, datetime.timezone.utc).isoformat()
+        self.patch(dispatch, "load_records", return_value=[
+            {"id": "c1", "group": "G", "index": 1, "cwd": "/work", "parent": "p1", "started": started_iso}])
+        def finish(_seconds):
+            self.classify_as("finished")
+        self.sleep.side_effect = finish
+        self.assertEqual(dispatch.wait_main(path), 0)
+        self.sleep.assert_called_with(dispatch.IDLE_POLL_S)
+
+
+class ChildPromptTest(ResumeBase):
+    LEGACY = (
+        "You were started by prompt-splitter as one of 3 prompts in a split, "
+        "and do not commit or push."
+    )
+
+    def test_legacy_paragraph_removed_and_scope_added_once(self):
+        text = f"Pedido X: fazer A.\n\n{self.LEGACY}\n\nFaca Y, sem mudar nada.\n\n\n"
+        out = dispatch.child_prompt(text)
+        self.assertNotIn("You were started", out)
+        self.assertIn("Pedido X: fazer A.", out)
+        self.assertIn("Faca Y, sem mudar nada.", out)
+        self.assertEqual(out.count(dispatch.SCOPE_LINE), 1)
+        self.assertTrue(out.endswith("\n\n" + dispatch.SCOPE_LINE))
+        self.assertEqual(dispatch.child_prompt(out), out)
+
+    def test_waiting_item_gets_the_short_prompt(self):
+        group = {"prompt": f"Pedido Z.\n\n{self.LEGACY}\n", "name": "z"}
+        with mock.patch.object(dispatch, "session_name", return_value="z"), \
+                mock.patch.object(dispatch.subprocess, "run",
+                                  return_value=mock.Mock(stdout="backgrounded · c9 · x", stderr="")) as run:
+            sid, _ = dispatch.start_group(group, "/work", None, parent="p1")
+        self.assertEqual(sid, "c9")
+        self.assertEqual(run.call_args.args[0][-1], dispatch.child_prompt(group["prompt"]))
+        self.assertIn(dispatch.SCOPE_LINE, run.call_args.args[0][-1])
+
+
+class StateIsolationTest(DispatchBase):
+    def test_suite_stops_path_is_not_under_real_home(self):
+        real_claude = os.path.join(os.path.expanduser("~"), ".claude")
+        for path in (stops._stops_path(), stops.PROJECTS_DIR, stops.JOBS_DIR, stops.STATE_DIR):
+            self.assertFalse(os.path.abspath(path).startswith(real_claude), path)
+
+
+class CopyAndRevivalTest(ResumeBase):
+    def stop_calls(self):
+        return [c for c in self.run.call_args_list if c.args and c.args[0][:2] == ["claude", "stop"]]
+
+    def test_copy_returned_by_resume_is_stopped(self):
+        self.store("error", self.NOW)
+        self.classify_as("error", self.NOW)
+        self.run.side_effect = lambda *a, **k: mock.Mock(stdout="backgrounded · copy9 · sess-copy", stderr="")
+        dispatch.resume_child(self.state, self.rec, self.NOW + 4000)
+        self.assertEqual([c.args[0][2] for c in self.stop_calls()], ["copy9"])
+
+    def test_preexisting_id_returned_by_resume_is_never_stopped(self):
+        self.live.return_value = {"other": {"id": "other"}}
+        self.store("error", self.NOW)
+        self.classify_as("error", self.NOW)
+        self.run.side_effect = lambda *a, **k: mock.Mock(stdout="backgrounded · other · sess-other", stderr="")
+        dispatch.resume_child(self.state, self.rec, self.NOW + 4000)
+        self.assertEqual(self.stop_calls(), [])
+
+    def test_reboot_with_running_children_needs_a_supervisor(self):
+        started = datetime.datetime.fromtimestamp(self.NOW - 600, datetime.timezone.utc).isoformat()
+        recs = [{"id": "c1", "group": "G", "index": 1, "started": started}]
+        self.patch(dispatch.time, "time", return_value=self.NOW)
+        self.classify_as("running", self.NOW)
+        self.assertTrue(dispatch.has_resumable("G", recs))
+
+    def test_old_finished_run_is_not_revived(self):
+        started = datetime.datetime.fromtimestamp(self.NOW - 8 * 24 * 3600, datetime.timezone.utc).isoformat()
+        recs = [{"id": "c1", "group": "G", "index": 1, "started": started}]
+        self.patch(dispatch.time, "time", return_value=self.NOW)
+        self.classify_as("running", self.NOW)
+        self.assertFalse(dispatch.has_resumable("G", recs))
+        self.classify.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

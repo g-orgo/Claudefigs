@@ -135,6 +135,23 @@ Quando todos os filhos de um split terminam, as respostas finais são entregues 
 
 Uma sessão que já pertence a um split (a sessão principal que despachou o grupo, ou um dos itens, inclusive quando o pedido chega pelo painel Splits) não abre grupo nem sessão nova para um pedido novo: ele vira um item novo do mesmo grupo. O hook avisa na própria sessão ("this session belongs to split group <id>") e o `dispatch.py` anexa sozinho: mantém o `group` e o `parent`, continua a numeração depois dos itens existentes e grava `batch` 2, 3... em cada anexo. O `after` pode citar itens que já existiam no grupo. Cada lote é entregue à mesma sessão principal quando todos os seus itens terminam, mesmo que o primeiro lote já tenha sido entregue (a entrega fica registrada como `<grupo>.<lote>`). `--append <grupo>` escolhe o grupo explicitamente e `--new-group` força um grupo novo; o salão do escritório sempre usa `--new-group`, porque ali cada pedido abre uma sala nova.
 
+## Retomada automática
+
+Cada envio tem um supervisor em segundo plano (`dispatch.py --wait`). Ele acompanha os splits até cada um terminar de verdade, por até 7 dias, e retoma os que pararem no meio com `claude --bg --resume`, na mesma sessão:
+
+- limite de uso: 1 minuto depois do reset, ou a cada 15 minutos quando o horário do reset é desconhecido, sem limite de tentativas;
+- erro da API: depois de 1, 3, 10 e 30 minutos, até 4 tentativas;
+- sessão cortada no meio: depois de 1 minuto, até 3 tentativas;
+- contexto cheio (auto-compact thrashing): depois de 1 minuto, até 2 tentativas, com a instrução de ler em trechos pequenos.
+
+O motivo da parada vem da conversa do próprio split. Um split parado não conta como completo e não libera os itens que dependem dele. Um split que você parou, que espera uma resposta sua, que está marcado como concluído ou cuja sessão foi trocada nunca é retomado sozinho. Esgotadas as tentativas, ele aparece como `parou sem terminar`; parada com mais de 24 horas não é retomada sozinha e aparece como `nao terminou`. O resultado entregue à sessão pai traz `NAO TERMINADO` e o motivo em cada item inacabado, e é entregue de novo se o item terminar depois.
+
+Para marcar um split como concluído à mão: `/prompt-splitter:done <id ou nome>` (`--undo` desfaz, `--list` lista).
+
+## O que cada split recebe
+
+Só o pedido original e os fatos daquela tarefa que ele não consegue descobrir sozinho. O dispatch acrescenta uma linha de escopo e nada mais: nem quantos splits existem, nem o que os outros fazem, nem um resumo do projeto.
+
 ## Sessões ocultas no `/resume`
 
 As sessões `split-*` são filhas de background e não aparecem no `/resume`: só a sessão pai fica na lista, e ao retomá-la o painel Splits abre de novo. Um hook de `Stop` e de `PostToolUse` (só quando `CLAUDE_SPLIT_CHILD=1`) grava um registro `{"type":"continued-in",...}` no fim do transcript da filha, sem espaços, porque o Claude Code procura esse texto exato. O alvo é o transcript do pai quando ele está na mesma pasta de projeto; senão, a própria filha (o filtro só exige que o alvo exista). O registro não muda o mtime do arquivo e é ignorado quando a própria filha é carregada (`claude attach` e `--resume <id>` continuam funcionando). No `/resume`, Ctrl+A (todos os projetos) também não mostra as filhas.
@@ -148,6 +165,12 @@ python3 scripts/hide_resume.py --all
 O comando imprime `hidden N of M` e pode ser repetido sem duplicar marcadores.
 
 Limitação: uma filha só some depois do primeiro uso de ferramenta ou do fim do turno; nos primeiros segundos após o disparo ela ainda pode aparecer.
+
+A sessão principal nunca é escondida, mesmo quando um split passa a hospedá-la. Se uma sessão sumiu do `/resume` por engano, restaure pelo id completo (há uma cópia de segurança em `~/.claude/state/prompt-splitter-backup/`):
+
+```
+python3 scripts/hide_resume.py --unhide <id completo> [--dry-run]
+```
 
 ## Visor `--splits` e o `/resume`
 

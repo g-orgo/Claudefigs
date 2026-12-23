@@ -10,6 +10,8 @@ import datetime as dt
 import glob
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -21,6 +23,10 @@ DEFER_DELAYS = (2, 6)
 TARGET_MARK = b'"parentUuid":'
 # Claude Code matches this exact text, so the marker must be written without spaces.
 MARKER_TEXT = '"type":"continued-in"'
+MARKER_BYTES = MARKER_TEXT.encode("utf-8")
+# Same length as the marker, so --unhide can flip it in place without moving any byte.
+UNHIDDEN_BYTES = MARKER_TEXT.replace("continued-in", "continued-no").encode("utf-8")
+BACKUP_DIR = os.path.expanduser("~/.claude/state/prompt-splitter-backup")
 
 
 def _completed(obj: dict) -> bool:
@@ -79,9 +85,121 @@ def target_for(transcript_path: str, session_id: str, parent: str) -> str:
     return session_id
 
 
+# Split children found through the agent registry: session id -> parent id. Only successes are
+# kept, so a later deferred mark can still look again while the record is not written yet.
+_ELIGIBLE: dict[str, str] = {}
+
+
+def _same(a: object, b: object) -> bool:
+    """Short and full session ids name the same session when their first 8 characters match."""
+    return isinstance(a, str) and isinstance(b, str) and bool(a) and a[:8] == b[:8]
+
+
+def _is_parent_of_any(session_id: str) -> bool:
+    return any(_same(obj.get("parent"), session_id) for obj in _records())
+
+
+def _epoch(value: object) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _agent_entry(session_id: str) -> dict | None:
+    """The registry entry of this session, or None on any failure (no mark then)."""
+    try:
+        out = subprocess.run(
+            ["claude", "agents", "--json", "--all"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if out.returncode != 0:
+            return None
+        data = json.loads(out.stdout)
+    except Exception:
+        return None
+    items = data
+    if isinstance(data, dict):
+        items = next((v for v in data.values() if isinstance(v, list)), [])
+    for entry in items if isinstance(items, list) else []:
+        if isinstance(entry, dict) and entry.get("sessionId") == session_id:
+            return entry
+    return None
+
+
+def _started_before_record(transcript_path: str, started: object) -> bool:
+    """True when the transcript's first timestamped record is later than the record's start."""
+    try:
+        start = _epoch(started)
+        if start is None:
+            return False
+        with open(transcript_path, encoding="utf-8", errors="replace") as fh:
+            for _, line in zip(range(200), fh):
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("timestamp"), str):
+                    first = _epoch(obj["timestamp"])
+                    return first is not None and first > start
+        return False
+    except Exception:
+        return False
+
+
+def _eligible_parent(session_id: str, transcript_path: str) -> str:
+    """Parent of an unrecorded session started inside a split, or "" when it may not be marked."""
+    if session_id in _ELIGIBLE:
+        return _ELIGIBLE[session_id]
+    try:
+        if os.environ.get("CLAUDE_SPLIT_CHILD") != "1":
+            return ""
+        if _recorded_child(session_id) or _is_parent_of_any(session_id):
+            return ""
+        entry = _agent_entry(session_id)
+        if entry is None:
+            return ""
+        rec = next((r for r in _records() if _same(r.get("id"), entry.get("id"))), None)
+        if rec is None or not _same(rec.get("id"), entry.get("id")):
+            return ""
+        parent = rec.get("parent")
+        if not isinstance(parent, str) or not parent:
+            return ""
+        if not _started_before_record(transcript_path, rec.get("started")):
+            return ""
+        _ELIGIBLE[session_id] = parent
+        return parent
+    except Exception:
+        return ""
+
+
+def may_mark(session_id: str, transcript_path: str = "") -> bool:
+    """The one eligibility rule, used by every path (hook, deferred marks, sweep, CLI).
+
+    A recorded split child may be hidden. The main session is never recorded, so it is never
+    hidden, even when it runs inside a child job (the env var is inherited there).
+    An unrecorded session is only marked when it was started inside a split (CLAUDE_SPLIT_CHILD=1),
+    the agent registry lists it as a recorded child, it is not the parent of any record, and its
+    transcript starts after the record's start. Any failure means no mark.
+    """
+    try:
+        if _recorded_child(session_id):
+            return True
+        return bool(_eligible_parent(session_id, transcript_path))
+    except Exception:
+        return False
+
+
 def hide(transcript_path: str, session_id: str, parent: str) -> bool:
     """Append the continued-in marker once; True when a line was written."""
     try:
+        if not may_mark(session_id, transcript_path):
+            return False
+        parent = parent or _ELIGIBLE.get(session_id, "")
         before = os.stat(transcript_path)
         with open(transcript_path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -229,7 +347,7 @@ def _hook() -> None:
         if not transcript or not session_id:
             return
         transcript, session_id = str(transcript), str(session_id)
-        parent = parent_of(session_id)
+        parent = parent_of(session_id) or _eligible_parent(session_id, transcript)
         if "--defer" not in sys.argv[1:]:
             hide(transcript, session_id, parent)
             return
@@ -251,9 +369,79 @@ def _hook() -> None:
         return
 
 
+def _recorded_child(session_id: str) -> bool:
+    return any(obj.get("id") == session_id[:8] for obj in _records())
+
+
+def _marker_offsets(path: str, session_id: str, size: int) -> list[int]:
+    """Byte offsets of the continued-in markers written for session_id, scanning up to `size`."""
+    offsets = []
+    with open(path, "rb") as fh:
+        pos = 0
+        for raw in fh:
+            start = pos
+            pos += len(raw)
+            if pos > size:
+                break
+            if MARKER_BYTES not in raw:
+                continue  # spaced markers are invisible to Claude Code and are left alone
+            try:
+                obj = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "continued-in" and obj.get("sessionId") == session_id:
+                # The raw key cannot sit inside a string value: quotes there are escaped.
+                offsets.append(start + raw.index(MARKER_BYTES))
+    return offsets
+
+
+def _before_write() -> None:
+    """Hook point between the scan and the write, so tests can simulate a live append."""
+
+
+def unhide(session_id: str, dry_run: bool = False, force: bool = False) -> str:
+    """Flips this session's continued-in markers to continued-no in place and forgets its sweep state."""
+    if _recorded_child(session_id) and not force:
+        return f"{session_id}: refused, recorded split child (use --force)"
+    paths = glob.glob(os.path.join(PROJECTS_DIR, "*", session_id + ".jsonl"))
+    if not paths:
+        return f"{session_id}: no transcript found"
+    lines = []
+    for path in paths:
+        st = os.stat(path)
+        offsets = _marker_offsets(path, session_id, st.st_size)
+        if dry_run or not offsets:
+            lines.append(f"{path}: {len(offsets)} marker(s){' (dry run)' if dry_run else ''}")
+            continue
+        _before_write()
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S%f")
+        shutil.copy2(path, os.path.join(BACKUP_DIR, f"{session_id}-{stamp}.jsonl"))
+        with open(path, "r+b") as fh:
+            for offset in offsets:
+                fh.seek(offset)
+                fh.write(UNHIDDEN_BYTES)
+        # Writes only touch bytes below the scanned size, so lines appended meanwhile survive.
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        lines.append(f"{path}: {len(offsets)} marker(s) flipped")
+    if not dry_run:
+        seen = _load_seen()
+        stale = [key for key in seen if os.path.basename(key)[: -len(".jsonl")] == session_id]
+        if stale:
+            for key in stale:
+                del seen[key]
+            _save_seen(seen)
+    return f"{session_id}: " + "; ".join(lines)
+
+
 def main() -> int:
     try:
-        if "--hook" in sys.argv[1:]:
+        args = sys.argv[1:]
+        if "--unhide" in args:
+            ids = [a for a in args[args.index("--unhide") + 1:] if not a.startswith("--")]
+            for sid in ids:
+                print(unhide(sid, dry_run="--dry-run" in args, force="--force" in args))
+        elif "--hook" in args:
             _hook()
         elif "--all" in sys.argv[1:]:
             _backfill(quiet="--quiet" in sys.argv[1:])

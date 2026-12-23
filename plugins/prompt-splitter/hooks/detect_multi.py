@@ -28,10 +28,24 @@ NOT_USER_PREFIXES = (
     "The split-pane plugin sent a message",
     "Resultados do split",
 )
+# Injected messages that are not typed by the user: agent/cross-session/task envelopes, a
+# system-reminder wrapping a session message or a system notification, optionally preceded by
+# the interrupt marker. Only the start of the prompt counts, so a quoted text later on is fine.
+NOT_USER_RE = re.compile(
+    r"^\s*(?:\[Request interrupted by user\]\s*)?(?:"
+    r"<agent-message|<cross-session-message|<task-notification|"
+    r"Another Claude session sent a message|"
+    r"<system-reminder[^>]*>\s*(?:Another Claude session sent a message|\[SYSTEM NOTIFICATION)"
+    r")"
+)
 
 # Prompts that must never be re-dispatched as new items: a dispatched item's own first prompt,
 # and the office room order that tells the parent to work inside itself (office.ROOM_PREFIX).
-NO_APPEND_MARKS = ("You were started by prompt-splitter", "nao use o prompt-splitter")
+NO_APPEND_MARKS = (
+    "You were started by prompt-splitter",
+    "nao use o prompt-splitter",
+    "Mexa so no que este pedido exige; sem commit nem push.",
+)
 STATE_FILE = os.path.expanduser("~/.claude/state/prompt-splitter.jsonl")
 
 
@@ -289,7 +303,7 @@ def main() -> int:
             return 0
         if prompt.lstrip().startswith("/") or OPT_OUT in prompt:
             return 0
-        if prompt.lstrip().startswith(NOT_USER_PREFIXES):
+        if prompt.lstrip().startswith(NOT_USER_PREFIXES) or NOT_USER_RE.match(prompt):
             return 0
         try:
             member = split_membership(str(data.get("session_id") or ""))

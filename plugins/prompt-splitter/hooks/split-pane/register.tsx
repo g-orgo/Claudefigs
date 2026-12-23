@@ -118,6 +118,8 @@ export type LiveAgent = {
   status?: string
   state?: string
   cwd?: string
+  pid?: number
+  marked?: boolean // set by applyMarks for an id in the manual done file
 }
 
 type Entry = {
@@ -202,6 +204,286 @@ export function parseRecords(text: string): SplitRecord[] {
   return out
 }
 
+// Stop classification of a split child, read from its own transcript (HANDOFF.md, 2026-12-22).
+export type StopKind =
+  | 'finished'
+  | 'asking'
+  | 'limit'
+  | 'thrashing'
+  | 'error'
+  | 'cut'
+  | 'user_stopped'
+  | 'displaced'
+  | 'unknown'
+
+export type StopInfo = { kind: StopKind; resumeAt?: number; gaveUp: boolean; reason?: string; stale?: boolean }
+// A row with the stop classification (`stop`) and the manual mark (`marked`, set by readLive).
+// Both are optional, so a row without them behaves as before.
+export type StopRow = ChildRow & { stop?: StopInfo; marked?: boolean }
+
+// One entry of ~/.claude/state/prompt-splitter-stops.json, keyed by record id.
+export type StopEntry = {
+  kind: string
+  since: number
+  resume_at: number | null
+  attempts: number
+  last_resume: number | null
+  gave_up: boolean
+  reason: string
+}
+
+// Inputs besides the transcript tail; the caller reads the files and passes the values in.
+export type StopContext = {
+  state?: string // agent state from `claude agents`
+  busy: boolean // agent status is busy
+  leftoverDone: boolean // result of leftoverShellDone; only consulted when busy
+  alive: boolean // agent has a live process (a pid)
+  displaced: boolean // agent.sessionId points to another session
+  now: number // epoch ms
+  mtimeMs: number // last write of the own transcript, epoch ms
+}
+
+// Job state of ~/.claude/jobs/<id>/state.json, reduced to the fields the leftover-shell rule reads.
+export type JobState = {
+  state?: string
+  tempo?: string
+  queued: number
+  kinds: unknown[]
+  tasks: number
+}
+
+export const CUT_MS = 60_000
+const ASKING_TOOLS = ['AskUserQuestion', 'ExitPlanMode']
+const SETTLED_SHELL_PAIRS: [string, string][] = [
+  ['done', 'idle'],
+  ['blocked', 'blocked'],
+]
+
+type StopBlock = { type?: string; text?: string; name?: string }
+type StopRecord = {
+  type?: string
+  timestamp?: string | number
+  isSidechain?: boolean
+  isMeta?: boolean
+  isApiErrorMessage?: boolean
+  error?: string
+  message?: { content?: unknown; stop_reason?: string }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Parses one JSON object; anything else (including malformed text) gives undefined.
+function parseObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text)
+    return isPlainObject(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function stopBlocks(record: StopRecord): StopBlock[] {
+  const content = record.message?.content
+  if (typeof content === 'string') return [{ type: 'text', text: content }]
+  if (!Array.isArray(content)) return []
+  return content.filter(isPlainObject) as StopBlock[]
+}
+
+function stopText(record: StopRecord): string {
+  return stopBlocks(record)
+    .filter(block => block.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+}
+
+// The last user or assistant record that is not a sidechain or meta record.
+function lastConversational(tail: string): StopRecord | undefined {
+  let last: StopRecord | undefined
+  for (const line of tail.split('\n')) {
+    if (line.trim() === '') continue
+    const value = parseObject(line)
+    if (value === undefined) continue
+    const record = value as StopRecord
+    if (record.type !== 'user' && record.type !== 'assistant') continue
+    if (record.isSidechain === true || record.isMeta === true) continue
+    last = record
+  }
+  return last
+}
+
+// Epoch ms of a record's timestamp, 0 when missing or unparseable.
+function recordTime(record: StopRecord): number {
+  const value = record.timestamp
+  return typeof value === 'string' || typeof value === 'number' ? toMs(value) : 0
+}
+
+// True when the last conversational record is an assistant end_turn with no tool_use (no pending question).
+export function isSettledTurn(tail: string): boolean {
+  const last = lastConversational(tail)
+  if (last === undefined || last.type !== 'assistant' || last.isApiErrorMessage === true) return false
+  if (last.message?.stop_reason !== 'end_turn') return false
+  return !stopBlocks(last).some(block => block.type === 'tool_use')
+}
+
+// Reads state.json text; missing or malformed text, or no inFlight object, gives undefined.
+export function parseJobState(text: string | null | undefined): JobState | undefined {
+  if (typeof text !== 'string') return undefined
+  const root = parseObject(text)
+  if (root === undefined || !isPlainObject(root.inFlight)) return undefined
+  const inFlight = root.inFlight
+  if (!Array.isArray(inFlight.kinds)) return undefined
+  return {
+    state: typeof root.state === 'string' ? root.state : undefined,
+    tempo: typeof root.tempo === 'string' ? root.tempo : undefined,
+    queued: typeof inFlight.queued === 'number' ? inFlight.queued : NaN,
+    kinds: inFlight.kinds,
+    tasks: typeof inFlight.tasks === 'number' ? inFlight.tasks : NaN,
+  }
+}
+
+// A busy child counts as finished when its turn is settled and its job only owns local bash shells.
+export function leftoverShellDone(job: JobState | undefined, turnSettled: boolean): boolean {
+  if (job === undefined || !turnSettled) return false
+  if (!SETTLED_SHELL_PAIRS.some(([state, tempo]) => job.state === state && job.tempo === tempo)) return false
+  if (job.queued !== 0) return false
+  if (job.kinds.some(kind => kind !== 'local_bash')) return false
+  return job.kinds.length > 0 || job.tasks === 0
+}
+
+function userKind(last: StopRecord, ctx: StopContext): StopKind {
+  if (stopText(last).trimStart().startsWith('[Request interrupted by user')) return 'user_stopped'
+  return ctx.now - ctx.mtimeMs >= CUT_MS ? 'cut' : 'unknown'
+}
+
+function assistantKind(last: StopRecord, ctx: StopContext): StopKind {
+  if (last.isApiErrorMessage === true) {
+    if (last.error === 'rate_limit') return 'limit'
+    if (stopText(last).includes('Autocompact is thrashing')) return 'thrashing'
+    return 'error'
+  }
+  const pending = stopBlocks(last).filter(block => block.type === 'tool_use')
+  if (pending.some(block => ASKING_TOOLS.includes(block.name ?? ''))) return 'asking'
+  // Any other pending tool only means a permission prompt when the agent is blocked and its process is alive.
+  if (pending.length > 0) return ctx.state === 'blocked' && ctx.alive ? 'asking' : quietKind(ctx)
+  if (last.message?.stop_reason === 'end_turn') return 'finished'
+  return quietKind(ctx)
+}
+
+// A stop without a clear signal: cut once the transcript has been quiet for CUT_MS, unknown before that.
+function quietKind(ctx: StopContext): StopKind {
+  return ctx.now - ctx.mtimeMs >= CUT_MS ? 'cut' : 'unknown'
+}
+
+// Classifies how a child stopped. Pure: the caller passes the transcript tail text and the context.
+export function classifyStop(tail: string, ctx: StopContext): StopKind {
+  let kind: StopKind = 'unknown'
+  // A settled end_turn wins over a stopped state: a child that finished and was stopped while idle is finished.
+  if (ctx.state === 'stopped' && !isSettledTurn(tail)) {
+    kind = 'user_stopped'
+  } else if (!ctx.busy || ctx.leftoverDone) {
+    const last = lastConversational(tail)
+    if (last !== undefined) kind = last.type === 'user' ? userKind(last, ctx) : assistantKind(last, ctx)
+  }
+  return ctx.displaced && kind !== 'finished' ? 'displaced' : kind
+}
+
+// Reads the stops file text; missing, malformed or other-version text gives an empty map.
+export function parseStops(text: string | null | undefined): Record<string, StopEntry> {
+  const out: Record<string, StopEntry> = {}
+  if (typeof text !== 'string') return out
+  const root = parseObject(text)
+  const children = root?.v === 1 ? root.children : undefined
+  if (!isPlainObject(children)) return out
+  for (const [id, raw] of Object.entries(children)) {
+    if (!isPlainObject(raw)) continue
+    if (typeof raw.kind !== 'string' || typeof raw.since !== 'number' || typeof raw.gave_up !== 'boolean') continue
+    out[id] = {
+      kind: raw.kind,
+      since: raw.since,
+      resume_at: typeof raw.resume_at === 'number' ? raw.resume_at : null,
+      attempts: typeof raw.attempts === 'number' ? raw.attempts : 0,
+      last_resume: typeof raw.last_resume === 'number' ? raw.last_resume : null,
+      gave_up: raw.gave_up,
+      reason: typeof raw.reason === 'string' ? raw.reason : '',
+    }
+  }
+  return out
+}
+
+// Inputs of one row's stop decision; the poll reads the files and passes the values in.
+export type StopInput = {
+  id: string // record id of the row
+  tail: string // own transcript text
+  agent?: LiveAgent
+  job?: JobState // read only when the agent is busy and its turn is settled
+  stop?: StopEntry // entry of prompt-splitter-stops.json for this id
+  mtimeMs: number // last write of the own transcript, 0 when missing
+  now: number // epoch ms
+}
+
+// The stop of one non-waiting row. Undefined while a busy row has an unsettled turn: it keeps reading as running.
+// The stops file only adds resumeAt, gaveUp and reason, and only when its kind equals the transcript's kind.
+// The supervisor runs `claude stop` on an idle child right before resuming it, so the agent reads as stopped
+// until the resume writes a record. A stopped agent whose last record predates our last resume was stopped by us.
+const RESUMABLE_STOPS: string[] = ['limit', 'error', 'cut', 'thrashing']
+
+export function stoppedByUs(input: StopInput): boolean {
+  if (input.agent?.state !== 'stopped' || isSettledTurn(input.tail)) return false
+  const entry = input.stop
+  if (entry === undefined || !RESUMABLE_STOPS.includes(entry.kind) || entry.last_resume === null) return false
+  const last = lastConversational(input.tail)
+  const at = last === undefined ? 0 : recordTime(last)
+  return at !== 0 && entry.last_resume * 1000 >= at
+}
+
+// Resumable stops older than this are never resumed on their own.
+export const STOP_HORIZON_MS = 24 * 60 * 60 * 1000
+
+// True when a resumable stop is older than STOP_HORIZON_MS. The reference is the resume time of a limit that has one,
+// otherwise the later of the last record and the last resume; the file mtime stands in for a missing record time.
+function staleOf(input: StopInput, kind: StopKind): boolean {
+  if (!RESUMABLE_STOPS.includes(kind)) return false
+  const entry = input.stop
+  const matches = entry !== undefined && entry.kind === kind
+  if (kind === 'limit' && matches && entry.resume_at !== null) return input.now - entry.resume_at * 1000 > STOP_HORIZON_MS
+  const last = lastConversational(input.tail)
+  const seen = last !== undefined ? recordTime(last) : 0
+  const ref = Math.max(seen || input.mtimeMs, (matches ? entry.last_resume ?? 0 : 0) * 1000)
+  return ref > 0 && input.now - ref > STOP_HORIZON_MS
+}
+
+export function stopOf(input: StopInput): StopInfo | undefined {
+  const ours = stoppedByUs(input)
+  const sessionId = input.agent?.sessionId
+  // A job hosting another session reports that session's busy state, not the child's.
+  const displaced = sessionId !== undefined && !sessionId.startsWith(input.id)
+  const busy = !displaced && (input.agent?.status === 'busy' || input.agent?.state === 'working')
+  const settled = isSettledTurn(input.tail)
+  if (busy && !settled) return undefined
+  const ctx: StopContext = {
+    state: ours ? undefined : input.agent?.state,
+    busy,
+    leftoverDone: busy && leftoverShellDone(input.job, settled),
+    alive: input.agent?.pid !== undefined,
+    displaced,
+    now: input.now,
+    mtimeMs: input.mtimeMs,
+  }
+  const kind = classifyStop(input.tail, ctx)
+  const entry = input.stop
+  const stale = staleOf(input, kind) || undefined
+  if (entry === undefined || entry.kind !== kind) return { kind, gaveUp: false, stale }
+  return {
+    kind,
+    resumeAt: entry.resume_at ?? undefined,
+    gaveUp: entry.gave_up,
+    reason: entry.reason === '' ? undefined : entry.reason,
+    stale,
+  }
+}
+
 // A just-dispatched child may not be in the live list yet, so a missing record
 // counts as running for this long after its start time, then as ended.
 export const MISSING_GRACE_MS = 90_000
@@ -212,10 +494,43 @@ export function isRunning(live: LiveAgent | undefined, startedMs: number, now: n
   return now - startedMs < MISSING_GRACE_MS
 }
 
+// A row is running by its own session only: a job hosting another session is never running for this child.
+export function rowRunning(id: string, live: LiveAgent | undefined, startedMs: number, now: number): boolean {
+  const sessionId = live?.sessionId
+  if (sessionId !== undefined && !sessionId.startsWith(id)) return false
+  return isRunning(live, startedMs, now)
+}
+
 // True when the item is finished: not running, not waiting, and either done or failed or asking the user.
-export function isComplete(child: ChildRow): boolean {
+export function isComplete(child: StopRow): boolean {
+  if (child.marked === true) return true
   if (child.isRunning || child.isWaiting) return false
+  if (child.stop !== undefined && NOT_COMPLETE_STOPS.includes(child.stop.kind)) return false
+  if (child.stop?.gaveUp === true) return false
   return !child.failed && !child.awaitsAnswer
+}
+
+// Stop kinds of a child that did not finish: it is not complete, whatever else the row says.
+const NOT_COMPLETE_STOPS: StopKind[] = ['limit', 'thrashing', 'error', 'cut', 'unknown', 'displaced', 'user_stopped']
+
+// Stop kinds that settle a child for delivery without making it complete (the delivery says why).
+const SETTLED_STOPS: StopKind[] = ['displaced', 'user_stopped']
+
+// The unfinished root item this waiting child depends on, found through chains of waiting items.
+// Visited items are skipped, so a dependency cycle ends instead of looping.
+function blockerOf(child: StopRow, siblings: StopRow[]): StopRow | undefined {
+  const seen = new Set<number>([child.index])
+  const queue: number[] = [...child.after]
+  while (queue.length > 0) {
+    const index = queue.shift() as number
+    if (seen.has(index)) continue
+    seen.add(index)
+    const dep = siblings.find(k => k.index === index)
+    if (dep === undefined) continue
+    if (dep.stop !== undefined && (dep.stop.gaveUp || SETTLED_STOPS.includes(dep.stop.kind))) return dep
+    if (dep.isWaiting) queue.push(...dep.after)
+  }
+  return undefined
 }
 
 // True when the last assistant turn of a transcript calls a tool that has no result yet, i.e. it waits for the user.
@@ -375,7 +690,7 @@ function rowsOf(records: SplitRecord[], live: LiveAgent[], now: number): ChildRo
   for (const agent of live) byId.set(agent.id, agent)
   const members = new Map<string, SplitRecord[]>()
   for (const r of records) members.set(r.group, [...(members.get(r.group) ?? []), r])
-  const out: ChildRow[] = []
+  const out: StopRow[] = []
   for (const group of members.values()) {
     const ordered = [...lastPerSlot(group)].sort((a, b) => toMs(a.started) - toMs(b.started))
     if (ordered.every(r => r.index !== undefined)) ordered.sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
@@ -384,7 +699,7 @@ function rowsOf(records: SplitRecord[], live: LiveAgent[], now: number): ChildRo
       const startedMs = toMs(r.started)
       const index = r.index ?? position + 1
       const isWaiting = r.state === 'waiting'
-      const running = !isWaiting && isRunning(agent, startedMs, now)
+      const running = !isWaiting && rowRunning(r.id, agent, startedMs, now)
       const failed = !running && !isWaiting && agent?.state === 'failed'
       // Ended idle without a done state: the item is finished but waits for the user.
       const blocked = !running && !isWaiting && agent !== undefined && agent.state !== 'done' && !failed
@@ -410,6 +725,7 @@ function rowsOf(records: SplitRecord[], live: LiveAgent[], now: number): ChildRo
         awaitsAnswer: false,
         failed,
         blocked,
+        marked: agent?.marked === true,
         batch: r.batch ?? 1,
       })
     })
@@ -518,14 +834,59 @@ export function rowColor(child: ChildRow, colors: Map<string, string>): string {
 }
 
 // Suffix of a waiting item: the labels of the items it waits on, looked up in its own group.
-export function waitingText(child: ChildRow, siblings: ChildRow[]): string {
+export function waitingText(child: StopRow, siblings: StopRow[]): string {
+  const blocker = blockerOf(child, siblings)
+  if (blocker !== undefined) return `bloqueada: item ${blocker.index} nao terminou`
   const labels = child.after.map(i => siblings.find(k => k.index === i)?.label ?? `item ${i}`)
   return labels.length ? `aguardando ${labels.join(', ')}` : 'na fila'
 }
 
+// Label of a child that stopped without finishing (its stop kind, or the give-up reason).
+// Labels of resumable stops older than the stale horizon: the plugin no longer resumes them on its own.
+const STALE_LABELS: Partial<Record<StopKind, string>> = {
+  limit: 'parou no limite de uso, nao terminou',
+  error: 'parou por erro, nao terminou',
+  cut: 'interrompida, nao terminou',
+  thrashing: 'contexto cheio, nao terminou',
+}
+
+function stopLabel(stop: StopInfo): string {
+  if (stop.gaveUp) return `parou sem terminar: ${stop.reason || stop.kind}`
+  if (stop.stale === true && STALE_LABELS[stop.kind] !== undefined) return STALE_LABELS[stop.kind] as string
+  switch (stop.kind) {
+    case 'limit':
+      return stop.resumeAt !== undefined
+        ? `parou no limite de uso, retoma as ${clockText(stop.resumeAt)}`
+        : 'parou no limite de uso, retoma sozinho'
+    case 'error':
+      return 'parou por erro, retoma sozinho'
+    case 'cut':
+      return 'interrompida, retoma sozinho'
+    case 'thrashing':
+      return 'contexto cheio, retoma sozinho'
+    case 'user_stopped':
+      return 'parada por voce, nao terminou'
+    case 'displaced':
+      return 'nao terminou, a sessao foi trocada'
+    default:
+      return 'estado desconhecido'
+  }
+}
+
+// HH:MM of an epoch time in seconds, in local time.
+function clockText(epochS: number): string {
+  const date = new Date(epochS * 1000)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
 // State suffix of an item row: what it does now, or why it is not finished.
-export function stateText(child: ChildRow, siblings: ChildRow[]): string {
+export function stateText(child: StopRow, siblings: StopRow[]): string {
   if (child.isWaiting) return waitingText(child, siblings)
+  if (child.marked === true) return 'concluida (marcada)'
+  const stop = child.stop
+  const reportsStop =
+    stop !== undefined && stop.kind !== 'finished' && stop.kind !== 'asking' && (!child.isRunning || stop.kind === 'displaced')
+  if (reportsStop) return stopLabel(stop)
   if (child.isRunning) return 'rodando'
   if (child.failed) return 'falhou'
   if (child.awaitsAnswer) return 'aguarda sua resposta'
@@ -560,8 +921,13 @@ export function childStatusText(child: ChildRow, parentTitle: string): string {
 
 // Groups whose children have all ended and that were not delivered yet.
 // A child no longer needs anything before delivery: complete, or failed (its error still goes to the parent).
-function isSettled(child: ChildRow): boolean {
-  return isComplete(child) || (child.failed && !child.isRunning && !child.isWaiting)
+function isSettled(child: StopRow, siblings: StopRow[]): boolean {
+  if (isComplete(child) || (child.failed && !child.isRunning && !child.isWaiting)) return true
+  if (child.isWaiting) return blockerOf(child, siblings) !== undefined
+  const stop = child.stop
+  if (stop === undefined || child.marked === true) return false
+  const settledStop = stop.gaveUp || SETTLED_STOPS.includes(stop.kind)
+  return settledStop && (!child.isRunning || stop.kind === 'displaced')
 }
 
 // Each dispatch run of a group is delivered once: the first run under the group id (as before),
@@ -571,15 +937,36 @@ export function deliveryKey(child: ChildRow): string {
   return batch > 1 ? `${child.group}.${batch}` : child.group
 }
 
-export function readyGroups(children: ChildRow[], done: readonly string[]): string[] {
-  const groups = new Map<string, ChildRow[]>()
+export function readyGroups(children: StopRow[], done: readonly string[]): string[] {
+  const groups = new Map<string, StopRow[]>()
   for (const child of children) {
     const key = deliveryKey(child)
     groups.set(key, [...(groups.get(key) ?? []), child])
   }
   return Array.from(groups)
-    .filter(([group, kids]) => !done.includes(group) && kids.every(isSettled))
+    .filter(
+      ([group, kids]) =>
+        !done.includes(group) && !done.includes(recordKey(group, kids)) && kids.every(kid => isSettled(kid, kids)),
+    )
     .map(([group]) => group)
+}
+
+// Why a settled item did not finish, in the pane wording; undefined when it finished or failed (its error is delivered as today).
+export function unfinishedReason(child: StopRow, siblings: StopRow[]): string | undefined {
+  if (isComplete(child) || !isSettled(child, siblings)) return undefined
+  if (child.isWaiting) return stateText(child, siblings)
+  const stop = child.stop
+  if (stop !== undefined && (stop.gaveUp || SETTLED_STOPS.includes(stop.kind))) return stateText(child, siblings)
+  return undefined
+}
+
+// Key a group is recorded under: the plain group id when every item finished, else the id and the unfinished item indices.
+export function recordKey(group: string, kids: StopRow[]): string {
+  const open = kids
+    .filter(kid => unfinishedReason(kid, kids) !== undefined)
+    .map(kid => kid.index)
+    .sort((a, b) => a - b)
+  return open.length === 0 ? group : `${group}!${open.join(',')}`
 }
 
 export function fallbackTitle(id: string): string {
@@ -920,9 +1307,19 @@ export function weavePrompt(items: ProgressItem[]): string {
   ].join('\n')
 }
 
-export function deliveryText(group: string, replies: { name: string; reply?: string }[]): string {
-  const sections = replies.map(r => `### ${r.name}\n${r.reply ?? '(sem resposta final)'}`)
-  return `Resultados do split (grupo ${group}):\n\n${sections.join('\n\n')}\n\n${CLOSING}`
+// `reason` is set for an item that did not finish; its line replaces the start of the reply.
+export function deliveryText(group: string, replies: { name: string; reply?: string; reason?: string }[]): string {
+  const open = replies.filter(r => r.reason !== undefined).length
+  const sections = replies.map(r => {
+    if (r.reason === undefined) return `### ${r.name}\n${r.reply ?? '(sem resposta final)'}`
+    const notDone = `NAO TERMINADO: ${r.reason}`
+    return r.reply === undefined ? `### ${r.name}\n${notDone}` : `### ${r.name}\n${notDone}\n${r.reply}`
+  })
+  const header =
+    open > 0
+      ? `Resultados do split (grupo ${group}), ${open} de ${replies.length} nao terminaram:`
+      : `Resultados do split (grupo ${group}):`
+  return `${header}\n\n${sections.join('\n\n')}\n\n${CLOSING}`
 }
 
 async function homeDir($: Dollar): Promise<string> {
@@ -1003,11 +1400,43 @@ async function weaveProgress($: Dollar, items: ProgressItem[]): Promise<void> {
 }
 
 // Throws when the list cannot be read, so no child is taken as ended by mistake.
+// One entry of ~/.claude/state/prompt-splitter-done.json, keyed by record id (written by /prompt-splitter:done).
+export type DoneMark = { name?: string; at?: number }
+
+// Reads the manual marks; missing or corrupt text gives no marks.
+export function parseMarks(text: string | null | undefined): Record<string, DoneMark> {
+  const out: Record<string, DoneMark> = {}
+  if (typeof text !== 'string') return out
+  const root = parseObject(text)
+  if (root === undefined) return out
+  for (const [id, raw] of Object.entries(root)) {
+    if (!isPlainObject(raw)) continue
+    out[id] = {
+      name: typeof raw.name === 'string' ? raw.name : undefined,
+      at: typeof raw.at === 'number' ? raw.at : undefined,
+    }
+  }
+  return out
+}
+
+// Overlays the marks on the live list: a marked id is idle and done, wins over busy and keeps its other fields.
+// A marked id absent from the live list is added as its own entry.
+export function applyMarks(live: LiveAgent[], marks: Record<string, DoneMark>): LiveAgent[] {
+  const marked = (id: string): boolean => Object.prototype.hasOwnProperty.call(marks, id)
+  const out = live.map(agent => (marked(agent.id) ? { ...agent, status: 'idle', state: 'done', marked: true } : agent))
+  for (const id of Object.keys(marks)) {
+    if (!live.some(agent => agent.id === id)) out.push({ id, status: 'idle', state: 'done', marked: true })
+  }
+  return out
+}
+
 async function readLive($: Dollar): Promise<LiveAgent[]> {
   const result = await $.process.run(['claude', 'agents', '--json', '--all'])
   if (result.exitCode !== 0) throw new Error('claude agents failed')
   const value: unknown = JSON.parse(result.stdout)
-  return Array.isArray(value) ? (value as LiveAgent[]) : []
+  const live = Array.isArray(value) ? (value as LiveAgent[]) : []
+  const marksPath = `${await homeDir($)}/.claude/state/prompt-splitter-done.json`
+  return applyMarks(live, parseMarks(await readText($, marksPath)))
 }
 
 function childTranscriptPath(home: string, child: ChildRow): string {
@@ -1023,8 +1452,137 @@ async function fillAnswers($: Dollar, rows: ChildRow[]): Promise<void> {
   }
 }
 
+// The own transcript of a child is the file named after its record id. The agent's sessionId is used only when it
+// starts with that id; another session's sessionId is the displaced case and is never read as the child's own.
+// Otherwise the single file of the project dir whose name starts with the record id is used; none or several give undefined.
+export function ownTranscriptFile(
+  recordId: string,
+  sessionId: string | undefined,
+  names: readonly string[],
+): string | undefined {
+  if (sessionId !== undefined && sessionId.startsWith(recordId)) return `${sessionId}.jsonl`
+  const matches = names.filter(name => name.startsWith(recordId) && name.endsWith('.jsonl'))
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+async function transcriptNames($: Dollar, dir: string): Promise<string[]> {
+  try {
+    return (await $.fs.list(dir)).filter(entry => entry.kind === 'file').map(entry => entry.name)
+  } catch {
+    return []
+  }
+}
+
+// Bytes read from the end of a transcript for the status, progress and answer checks.
+const TAIL_BYTES = 256 * 1024
+
+// Start offset of a tail read of `limit` bytes from a file of `size` bytes.
+export function tailOffset(size: number, limit: number): number {
+  return Math.max(0, size - limit)
+}
+
+// Drops the partial first line of a tail that starts inside a line. A read from offset 0 is whole and kept as is.
+export function dropPartialLine(raw: string, offset: number): string {
+  if (offset === 0) return raw
+  const cut = raw.indexOf('\n')
+  return cut === -1 ? '' : raw.slice(cut + 1)
+}
+
+// True when the text holds a user or assistant record, so the tail shows a turn.
+export function hasTurnRecord(text: string): boolean {
+  return /"type"\s*:\s*"(user|assistant)"/.test(text)
+}
+
+// True when a cached tail must be read again: no cache, or the file changed size or mtime.
+export function needsRead(cached: { size: number; mtimeMs: number } | undefined, size: number, mtimeMs: number): boolean {
+  return cached === undefined || cached.size !== size || cached.mtimeMs !== mtimeMs
+}
+
+// Path of the own transcript of a child, or undefined when it has none.
+async function ownTranscriptPath($: Dollar, child: ChildRow): Promise<string | undefined> {
+  const dir = `${await homeDir($)}/.claude/projects/${slugFor(child.cwd)}`
+  const sessionId = liveIds.get(child.id)
+  const ownSession = sessionId !== undefined && sessionId.startsWith(child.id)
+  const file = ownTranscriptFile(child.id, sessionId, ownSession ? [] : await transcriptNames($, dir))
+  return file === undefined ? undefined : `${dir}/${file}`
+}
+
+// Own transcript tail text and its last write time (0 when there is no own transcript).
+async function transcriptOf($: Dollar, child: ChildRow): Promise<{ text: string; mtimeMs: number }> {
+  const path = await ownTranscriptPath($, child)
+  if (path === undefined) return { text: '', mtimeMs: 0 }
+  return tailTextOf($, path)
+}
+
+// Last part of the own transcript, used by the status, progress and answer checks. Cheap by design.
 async function readTranscriptText($: Dollar, child: ChildRow): Promise<string> {
-  return readText($, childTranscriptPath(await homeDir($), child))
+  return (await transcriptOf($, child)).text
+}
+
+// Whole own transcript text, used where the full last reply is needed (delivery).
+async function readFullText($: Dollar, child: ChildRow): Promise<string> {
+  const path = await ownTranscriptPath($, child)
+  return path === undefined ? '' : readText($, path)
+}
+
+// Tail text per transcript path, valid while its size and mtime do not change. Bounded to the paths of the current poll.
+const tailCache = new Map<string, { size: number; mtimeMs: number; text: string }>()
+let tailUsed = new Set<string>()
+
+async function tailTextOf($: Dollar, path: string): Promise<{ text: string; mtimeMs: number }> {
+  tailUsed.add(path)
+  let size: number
+  let mtimeMs: number
+  try {
+    const stat = await $.fs.stat(path, { resolve: true })
+    size = stat.size
+    mtimeMs = stat.mtimeMs
+  } catch {
+    tailCache.delete(path)
+    return { text: '', mtimeMs: 0 }
+  }
+  const cached = tailCache.get(path)
+  if (!needsRead(cached, size, mtimeMs) && cached !== undefined) return { text: cached.text, mtimeMs }
+  const text = await readTail($, path, size)
+  tailCache.set(path, { size, mtimeMs, text })
+  return { text, mtimeMs }
+}
+
+// Reads the last TAIL_BYTES of a transcript; grows the read 4x until it holds a turn record or the file is whole.
+async function readTail($: Dollar, path: string, size: number): Promise<string> {
+  let limit = TAIL_BYTES
+  for (;;) {
+    const offset = tailOffset(size, limit)
+    try {
+      const raw = offset >= size ? '' : await $.fs.read(path, { offset, length: limit })
+      const text = dropPartialLine(raw, offset)
+      if (offset === 0 || hasTurnRecord(text)) return text
+    } catch {
+      return ''
+    }
+    limit *= 4
+  }
+}
+
+// Job state file of a child, named after its record id (never the agent sessionId).
+export function jobStatePath(home: string, recordId: string): string {
+  return `${home}/.claude/jobs/${recordId}/state.json`
+}
+
+// Fills `stop` for every non-waiting row. The job state is read only for a busy row with a settled turn.
+async function fillStops($: Dollar, rows: StopRow[], live: LiveAgent[], home: string, now: number): Promise<void> {
+  const stops = parseStops(await readText($, `${home}/.claude/state/prompt-splitter-stops.json`))
+  for (const row of rows) {
+    if (row.isWaiting) continue
+    const agent = live.find(a => a.id === row.id)
+    const { text, mtimeMs } = await transcriptOf($, row)
+    const busy = agent?.status === 'busy' || agent?.state === 'working'
+    const job =
+      busy && isSettledTurn(text)
+        ? parseJobState(await readText($, jobStatePath(home, row.id)))
+        : undefined
+    row.stop = stopOf({ id: row.id, tail: text, agent, job, stop: stops[row.id], mtimeMs, now })
+  }
 }
 
 // Background subagents of a transcript live in its sibling 'subagents' folder. Missing folder = 0.
@@ -1119,6 +1677,16 @@ export function statusText(children: ChildRow[]): string {
 }
 
 export async function pollOnce($: Dollar): Promise<void> {
+  tailUsed = new Set()
+  try {
+    await pollBody($)
+  } finally {
+    // Keeps only the transcript tails read by this poll.
+    for (const path of tailCache.keys()) if (!tailUsed.has(path)) tailCache.delete(path)
+  }
+}
+
+async function pollBody($: Dollar): Promise<void> {
   const me = await $.session.id()
   const home = await homeDir($)
   const deliveredFile = `${home}/.claude/state/prompt-splitter-delivered.json`
@@ -1142,6 +1710,7 @@ export async function pollOnce($: Dollar): Promise<void> {
   // Only the groups whose parent is this session are delivered.
   const mine = buildRows(records, live, me, now)
   await fillAnswers($, mine)
+  await fillStops($, mine, live, home, now)
   const recorded = new Map<string, string>()
   for (const r of records) if (r.parent_transcript) recorded.set(r.group, r.parent_transcript)
 
@@ -1149,6 +1718,7 @@ export async function pollOnce($: Dollar): Promise<void> {
   const cwd = await $.session.cwd()
   for (const group of selectGroups(records, live, me, scope, now).filter(g => groupInCwd(g, cwd))) {
     await fillAnswers($, group.children)
+    await fillStops($, group.children, live, home, now)
     const path = await parentTranscriptPath($, home, group, recorded, now)
     titled.push({ ...group, parentTitle: await parentTitleOf($, group.parent, path, now) })
   }
@@ -1200,28 +1770,31 @@ export async function pollOnce($: Dollar): Promise<void> {
   }
 
   for (const group of readyGroups(mine, await doneGroups())) {
-    if (inFlight.has(group)) continue
-    inFlight.add(group)
+    const members = mine.filter(c => deliveryKey(c) === group)
+    const key = recordKey(group, members)
+    if (inFlight.has(key)) continue
+    inFlight.add(key)
     try {
       // Re-read right before delivering, so a group recorded meanwhile is never sent twice.
       const latest = await doneGroups()
-      if (latest.includes(group)) continue
-      const replies: { name: string; reply?: string }[] = []
-      for (const kid of mine.filter(c => deliveryKey(c) === group)) {
-        const reply = finalReply(await readTranscriptText($, kid))
-        replies.push({ name: kid.name, reply })
+      if (latest.includes(group) || latest.includes(key)) continue
+      const replies: { name: string; reply?: string; reason?: string }[] = []
+      for (const kid of members) {
+        // A waiting item has no reply to show; its reason says what it waits for.
+        const reply = kid.isWaiting ? undefined : finalReply(await readFullText($, kid))
+        replies.push({ name: kid.name, reply, reason: unfinishedReason(kid, members) })
       }
       // Recorded durably before submitting, so a restart or a lost $.state never resends it.
       // If the write fails, nothing is submitted and the group is retried on the next tick.
       try {
-        await $.fs.write(deliveredFile, JSON.stringify([...latest, group]))
+        await $.fs.write(deliveredFile, JSON.stringify([...latest, key]))
       } catch {
         continue
       }
-      await update($, delivered, ids => (ids.includes(group) ? ids : [...ids, group]))
+      await update($, delivered, ids => (ids.includes(key) ? ids : [...ids, key]))
       await $.prompt.submit({ text: deliveryText(group, replies) })
     } finally {
-      inFlight.delete(group)
+      inFlight.delete(key)
     }
   }
 }

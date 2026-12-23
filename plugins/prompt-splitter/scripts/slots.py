@@ -16,6 +16,8 @@ from typing import Iterator
 
 STATE_DIR = os.path.expanduser("~/.claude/state")
 STATE_FILE = os.path.join(STATE_DIR, "prompt-splitter.jsonl")
+# Items the user marked as done by hand (/prompt-splitter:done): {id: {"at": iso}}.
+DONE_FILE = os.path.join(STATE_DIR, "prompt-splitter-done.json")
 LAUNCHES_FILE = os.path.join(STATE_DIR, "prompt-splitter-launches.json")
 LOCK_FILE = os.path.join(STATE_DIR, "prompt-splitter-launch.lock")
 CONFIG_PATH = os.path.expanduser("~/.claude/prompt-splitter.json")
@@ -127,7 +129,27 @@ def load_live_agents() -> dict | None:
         print(f"Could not read `claude agents --json --all`: {exc}", file=sys.stderr)
         return None
     items = data if isinstance(data, list) else data.get("agents", [])
-    return {item["id"]: item for item in items if isinstance(item, dict) and item.get("id")}
+    return apply_done_marks({item["id"]: item for item in items if isinstance(item, dict) and item.get("id")})
+
+
+def load_done_marks() -> dict:
+    """Return {id: mark} of the items marked as done by hand; {} when there is none."""
+    try:
+        with open(DONE_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def apply_done_marks(agents: dict) -> dict:
+    """A marked item counts as ended (idle, done) even while its session is busy or gone,
+    so its dependents start and its slot is freed. The user's mark wins over the live state."""
+    for item_id in load_done_marks():
+        live = dict(agents.get(item_id) or {"id": item_id})
+        live.update({"status": "idle", "state": "done", "marked": True})
+        agents[item_id] = live
+    return agents
 
 
 def load_records(path: str | None = None) -> list[dict]:

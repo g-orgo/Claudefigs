@@ -17,6 +17,7 @@ if SCRIPTS_DIR not in sys.path:
 
 import status  # noqa: E402  (scripts dir is added to sys.path above)
 from office.model import Line, Question, Worker  # noqa: E402
+from stops import usage_limit  # noqa: E402  (re-export: the limit reader lives in stops.py)
 
 TAIL = 200  # activity lines kept per worker
 CLIP = 300  # characters kept per transcript line
@@ -280,78 +281,6 @@ def read_tail(path: str) -> str:
     with _cache_lock:
         _tail_cache[path] = (mtime, data)
     return data
-
-
-LIMIT_RE = re.compile(
-    r"(?:(\d+)-hour limit|(session) limit|(weekly) limit)"
-    r".*?resets\s+(?:([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(?:at\s+)?)?"
-    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)",
-    re.IGNORECASE,
-)
-
-
-def _limit_kind(match) -> str:
-    if match.group(1):
-        return f"{int(match.group(1))}-hour"
-    return "session" if match.group(2) else "weekly"
-
-
-def _reset_ms(match, limit_dt: dt.datetime) -> float:
-    """Next wall-clock occurrence of the reset time, in its own timezone, strictly after the limit record."""
-    try:
-        zone = ZoneInfo(match.group(9).strip())
-    except Exception:  # unknown timezone name: the reset is unknown.
-        return 0.0
-    hour = int(match.group(6)) % 12 + (12 if match.group(8).lower() == "pm" else 0)
-    minute = int(match.group(7) or 0)
-    local = limit_dt.astimezone(zone)
-    if match.group(4):
-        try:
-            month = dt.datetime.strptime(match.group(4)[:3].title(), "%b").month
-        except ValueError:
-            return 0.0
-        day = int(match.group(5))
-        for year in (local.year, local.year + 1):
-            try:
-                candidate = dt.datetime(year, month, day, hour, minute, tzinfo=zone)
-            except ValueError:
-                return 0.0
-            if candidate > limit_dt:
-                return candidate.timestamp() * 1000
-        return 0.0
-    for offset in (0, 1):
-        day_value = local.date() + dt.timedelta(days=offset)
-        candidate = dt.datetime(day_value.year, day_value.month, day_value.day, hour, minute, tzinfo=zone)
-        if candidate > limit_dt:
-            return candidate.timestamp() * 1000
-    return 0.0
-
-
-def usage_limit(path: str) -> tuple[str, float, float] | None:
-    """(kind, limit_at_ms, reset_ms) when the last meaningful entry of the transcript is a rate-limit record."""
-    entries = [e for e in (parse_entry(raw) for raw in read_tail(path).split("\n")) if e is not None]
-    for entry in reversed(entries):
-        kind_of = entry.get("type")
-        if kind_of == "user" and not entry.get("isMeta"):
-            return None  # the user wrote after the limit: the session moved on.
-        if kind_of != "assistant":
-            continue
-        if not (entry.get("isApiErrorMessage") and entry.get("error") == "rate_limit"):
-            return None  # real assistant output after any limit: nothing is stopped.
-        content = (entry.get("message") or {}).get("content") or []
-        text = " ".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
-        match = LIMIT_RE.search(text)
-        try:
-            limit_dt = dt.datetime.fromisoformat(str(entry.get("timestamp") or "").replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        if limit_dt.tzinfo is None:
-            limit_dt = limit_dt.replace(tzinfo=dt.timezone.utc)
-        limit_at = limit_dt.timestamp() * 1000
-        if match is None:
-            return ("session", limit_at, 0.0)
-        return (_limit_kind(match), limit_at, _reset_ms(match, limit_dt))
-    return None
 
 
 def default_read_lines(path: str) -> list[Line]:
