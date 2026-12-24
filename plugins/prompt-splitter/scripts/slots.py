@@ -28,6 +28,7 @@ DEFAULT_SESSION_MB = 1500
 MIN_RESERVE_MB = 2048
 RESERVE_FRACTION = 0.15
 PRESSURE_LIMIT = 10.0
+STALL_MIN_MB = 1024  # available RAM needed to start the only session of an idle group
 BUSY_WINDOW_S = 45  # a noted launch counts as running for this long
 RAM_WINDOW_S = 90  # a noted launch reserves its RAM for this long
 PRUNE_AFTER_S = 600
@@ -226,8 +227,12 @@ def _busy_ids(agents: dict, records: list[dict]) -> set[str]:
     return ids
 
 
-def free_slots(agents: dict, records: list[dict], now: float | None = None, limit: int | None = None) -> int:
-    """How many more split sessions may start now, across all groups."""
+def free_slots(
+    agents: dict, records: list[dict], now: float | None = None, limit: int | None = None, group: str | None = None
+) -> int:
+    """How many more split sessions may start now, across all groups.
+    `group` is the group asking: when none of its sessions is running it may start one even if the RAM
+    estimate has no room, so another group or a heavy program never leaves its queue stuck."""
     now = time.time() if now is None else now
     cfg = load_config()
     cap = limit if limit is not None else max_sessions(cfg)
@@ -247,4 +252,8 @@ def free_slots(agents: dict, records: list[dict], now: float | None = None, limi
     free = max(0, room)
     if running == 0 and recent == 0:
         free = max(free, 1)  # never let the queue get stuck with nothing running
+    elif group is not None and free < 1 and cap - running >= 1 and mem.get("available", 0) >= STALL_MIN_MB:
+        members = {r.get("id") for r in records if r.get("group") == group and r.get("id")}
+        if not members & (busy | set(_recent_launch_ids(RAM_WINDOW_S, now))):
+            free = 1
     return free

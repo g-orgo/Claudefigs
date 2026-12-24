@@ -80,7 +80,7 @@ Dentro de uma sala, o que você digita vai só para a sessão pai da sala (a que
 
 ### Limite de sessões simultâneas
 
-O dispatch não abre todas as sessões de uma vez. Ele calcula quantas cabem na memória e inicia só essas; o resto aparece como "na fila" e começa sozinho conforme as vagas se liberam. O limite é global, somando todos os grupos de split. No automático, ele é o menor entre metade das threads da CPU e metade da RAM dividida por 1500 MB (em um PC de 16 GB com 12 threads, dá 5). Se a RAM disponível menos uma reserva não couber mais uma sessão de 1500 MB, menos sessões são abertas. Com pressão de memória no kernel (PSI some avg10 >= 10), nada novo é iniciado.
+O dispatch não abre todas as sessões de uma vez. Ele calcula quantas cabem na memória e inicia só essas; o resto aparece como "na fila" e começa sozinho conforme as vagas se liberam. O limite é global, somando todos os grupos de split. No automático, ele é o menor entre metade das threads da CPU e metade da RAM dividida por 1500 MB (em um PC de 16 GB com 12 threads, dá 5). Se a RAM disponível menos uma reserva não couber mais uma sessão de 1500 MB, menos sessões são abertas. Mesmo assim, um grupo sem nenhuma sessão rodando sempre pode iniciar o próximo item, desde que haja vaga no máximo de sessões e 1024 MB disponíveis, para a fila não travar por causa de outro grupo ou de um programa pesado. Com pressão de memória no kernel (PSI some avg10 >= 10), nada novo é iniciado.
 
 Configuração opcional em `~/.claude/prompt-splitter.json`:
 

@@ -88,6 +88,28 @@ class FreeSlotsTest(SlotsBase):
         self.set_mem(16280576, 100 * 1024)
         self.assertEqual(slots.free_slots({}, [], limit=5), 1)
 
+    def test_idle_group_gets_one_slot_with_low_ram_while_another_group_runs(self):
+        # Seen on 2026-12-24: 2973 MB available, one busy session of another group, the queue never moved.
+        self.set_mem(16280576, 2973 * 1024)
+        agents = {"a1": {"status": "idle", "state": "done"}, "b1": BUSY}
+        records = [self.record("a", 1, "a1"), self.record("b", 1, "b1")]
+        self.assertEqual(slots.free_slots(agents, records, limit=5), 0)
+        self.assertEqual(slots.free_slots(agents, records, limit=5, group="a"), 1)
+        self.assertEqual(slots.free_slots(agents, records, limit=5, group="b"), 0)
+
+    def test_idle_group_slot_keeps_the_safety_limits(self):
+        agents = {"b1": BUSY}
+        records = [self.record("a", 1, "a1"), self.record("b", 1, "b1")]
+        self.set_mem(16280576, 2973 * 1024)
+        self.assertEqual(slots.free_slots(agents, records, limit=1, group="a"), 0)
+        slots.note_launch("a1")
+        self.assertEqual(slots.free_slots(agents, records, limit=5, group="a"), 0)
+        self.set_mem(16280576, 900 * 1024)
+        self.assertEqual(slots.free_slots(agents, records, limit=5, group="c"), 0)
+        self.set_mem(16280576, 2973 * 1024)
+        self.set_pressure(15.0)
+        self.assertEqual(slots.free_slots(agents, records, limit=5, group="c"), 0)
+
     def test_recent_launches_reserve_ram(self):
         # About 2385 MB reserve (15% of 15899 MB) plus 4 sessions of 1500 MB free: 4 slots.
         self.set_mem(16280576, 8500 * 1024)

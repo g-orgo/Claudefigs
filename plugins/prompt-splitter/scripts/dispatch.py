@@ -443,7 +443,7 @@ def try_launch(state: dict, item: dict, agents: dict, agents_at: float) -> bool:
         latest = last_per_index([r for r in records if r.get("group") == state["common"]["group"]])
         if not all(dep_ended(state, dep, agents, now, latest) for dep in item["after"]):
             return False
-        if free_slots(agents, records, now=agents_at, limit=state.get("max")) < 1:
+        if free_slots(agents, records, now=agents_at, limit=state.get("max"), group=state["common"]["group"]) < 1:
             return False
         launch_waiting(state, item)
         return True
@@ -566,7 +566,9 @@ def resume_child(state: dict, rec: dict, now: float) -> None:
         session = str((agent or {}).get("sessionId") or "")
         if session and session != own.stem:
             return  # the job hosts another session
-        if free_slots(agents, load_records(STATE_FILE), now=now, limit=state.get("max")) < 1:
+        if free_slots(
+            agents, load_records(STATE_FILE), now=now, limit=state.get("max"), group=state["common"]["group"]
+        ) < 1:
             return
         attempt = int(record_resume(child, now)["attempts"])
         note_launch(child)
