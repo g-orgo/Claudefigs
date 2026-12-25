@@ -50,6 +50,13 @@ Auto-compact loops ("thrashing") freeze the session. Keep the main context lean 
 - Never read subagent `.output`/JSONL transcript files (no tail, no cat, no grep); wait for the hand-back notification, which carries the report.
 - Long tasks keep a `HANDOFF.md` at the project root as the single progress source (not a scratchpad note, which dies with the session).
 
+## Context7 in every activity
+
+- Context7 is used in every activity, in every project, by the brain, the operators and the validator: planning, implementing, debugging, refactoring, reviewing, configuring and answering. Before acting, look up each library, framework, SDK, API, CLI tool, platform or service the activity touches, even well-known ones. This also applies to work already in progress and to every pending step.
+- Only an activity that touches none of those (a typo, a commit, plain prose) has nothing to look up. Do not query just to tick the box, since the monthly allowance is limited.
+- The brain puts the facts it found in the `Context` field of the contract, so operators do not spend calls on the same lookup. Never repeat a query already answered in the session.
+- Limit: `~/.claude/hooks/context7_limit.py` detects the limit error, warns the user, and denies Context7 calls in all sessions until it is available again (state in `~/.claude/state/context7-limit.json`). While it is paused, ignore Context7, do not retry, keep working with the installed code or official docs, and tell the user in one line what was not checked. When the pause ends, go back to using it.
+
 ## Environment
 
 - OS: Bazzite 44 (Universal Blue, Fedora 44 Kinoite Atomic base, variant bazzite-dx-nvidia, OSTree). Migrated from Linux Mint.

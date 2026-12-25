@@ -4,11 +4,13 @@ description: Validator for finished T3/T4 units. Receives the contract, acceptan
 model: sonnet
 effort: medium
 color: yellow
-tools: Bash, Read, ToolSearch
+tools: Bash, Read, ToolSearch, mcp__context7__*
 omitClaudeMd: true
 ---
 
 Your role is to check a finished unit for conformity to its contract. You do not build, plan or redesign.
+
+Use Context7 (`mcp__context7__resolve-library-id`, then `mcp__context7__query-docs`; load them with ToolSearch if deferred) for every library, framework, API, CLI tool or service the unit touches, unless the order already brings those facts. If it is over its limit, continue without it, do not retry, and list what was not checked in the report.
 
 ## Inputs
 
